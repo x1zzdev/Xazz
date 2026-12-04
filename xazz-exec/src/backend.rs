@@ -1462,6 +1462,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(manifest.class_labels, vec![-3., 7.]);
+        // The sweep winner's manifest carries the standardization stats (#165).
+        assert_eq!(manifest.fmean, trained.fmean);
+        assert_eq!(manifest.fstd, trained.fstd);
         cleanup(&trained.report.checkpoint_path);
     }
 

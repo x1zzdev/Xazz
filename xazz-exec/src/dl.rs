@@ -732,10 +732,22 @@ pub struct CheckpointManifest {
     pub final_val_loss: Option<f64>,
     pub stopped_early: bool,
     pub best_epoch: usize,
+    /// Per-feature z-score mean applied by the training/predict preprocessing
+    /// (issue #165). Empty for legacy manifests written before stats persistence.
+    #[serde(default)]
+    pub fmean: Vec<f64>,
+    /// Per-feature z-score standard deviation applied by the preprocessing
+    /// (issue #165). Empty for legacy manifests written before stats persistence.
+    #[serde(default)]
+    pub fstd: Vec<f64>,
 }
 
 impl CheckpointManifest {
     /// Builds a manifest from a training report and the declared layer graph.
+    ///
+    /// The standardization statistics ([`Self::fmean`]/[`Self::fstd`]) are left
+    /// empty here — use [`Self::from_trained`] when the stats are available, so a
+    /// separate run can replay the exact training preprocessing (issue #165).
     pub fn from_report(report: &TrainReport, layers: &[LayerKind]) -> Self {
         Self {
             class_labels: report.class_labels.clone(),
@@ -754,13 +766,34 @@ impl CheckpointManifest {
             final_val_loss: report.final_val_loss,
             stopped_early: report.stopped_early,
             best_epoch: report.best_epoch,
+            fmean: Vec::new(),
+            fstd: Vec::new(),
         }
     }
 
-    /// Builds a manifest from a materialised [`TrainedModel`].
+    /// Builds a manifest from a materialised [`TrainedModel`], including the
+    /// standardization statistics persisted for leakage-free reuse (issue #165).
     pub fn from_trained(trained: &TrainedModel) -> Self {
-        Self::from_report(&trained.report, &trained.layers)
+        let mut manifest = Self::from_report(&trained.report, &trained.layers);
+        manifest.fmean = trained.fmean.clone();
+        manifest.fstd = trained.fstd.clone();
+        manifest
     }
+}
+
+/// Standardization statistics persisted in a checkpoint manifest (issue #165).
+///
+/// A separate run can replay the exact training preprocessing (`NaN` → mean
+/// imputation, per-feature z-score) from these values instead of refitting them
+/// on the prediction data, which would leak distribution information.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckpointStats {
+    /// Feature column order (1:1 with `fmean`/`fstd`).
+    pub feature_names: Vec<String>,
+    /// Per-feature z-score mean.
+    pub fmean: Vec<f64>,
+    /// Per-feature z-score standard deviation.
+    pub fstd: Vec<f64>,
 }
 
 /// Sidecar manifest path for a Burn checkpoint path (`.json` → `.meta.json`).
@@ -934,6 +967,39 @@ pub fn load_checkpoint_manifest(
         ));
     }
     Ok(Some(manifest))
+}
+
+/// Reads the standardization statistics persisted in a checkpoint manifest (#165).
+///
+/// Returns `Ok(None)` when the manifest is absent (legacy checkpoint) or predates
+/// stats persistence, so callers can fall back to legacy behaviour. Returns an
+/// error when the persisted stats are malformed — the feature order and the
+/// mean/std vectors must have matching lengths.
+pub fn load_checkpoint_stats(checkpoint_path: &str) -> Result<Option<CheckpointStats>, String> {
+    let Some(manifest) = load_checkpoint_manifest(checkpoint_path)? else {
+        return Ok(None);
+    };
+    if manifest.fmean.is_empty() && manifest.fstd.is_empty() {
+        return Ok(None);
+    }
+    let consistent = manifest.fmean.len() == manifest.fstd.len()
+        && (manifest.feature_names.is_empty()
+            || manifest.feature_names.len() == manifest.fmean.len());
+    if !consistent {
+        return Err(format!(
+            "{} '{}'",
+            tr(
+                "checkpoint manifest standardization stats are inconsistent",
+                "체크포인트 매니페스트 표준화 통계가 일치하지 않습니다"
+            ),
+            manifest_path(checkpoint_path)
+        ));
+    }
+    Ok(Some(CheckpointStats {
+        feature_names: manifest.feature_names,
+        fmean: manifest.fmean,
+        fstd: manifest.fstd,
+    }))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1683,10 +1749,13 @@ where
     };
 
     // Versioned sidecar manifest (D3) — written next to the Burn record so a
-    // later load can validate format compatibility and model shape. Skipped for
+    // later load can validate format compatibility and model shape, and replay
+    // the training standardization without refitting (issue #165). Skipped for
     // unpersisted sweep combinations; the winner is written once by `sweep`.
     if persist {
-        let manifest = CheckpointManifest::from_report(&report, layers);
+        let mut manifest = CheckpointManifest::from_report(&report, layers);
+        manifest.fmean = fmean.clone();
+        manifest.fstd = fstd.clone();
         save_checkpoint_manifest(&report.checkpoint_path, &manifest)?;
     }
 
@@ -3119,6 +3188,86 @@ mod tests {
         let ckpt = dir.join("Absent.json").to_string_lossy().to_string();
         assert_eq!(load_checkpoint_manifest(&ckpt).expect("no error"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_manifest_persists_standardization_stats() {
+        let dir = temp_dir("manifest_stats");
+        let ckpt = dir.join("Stats.json").to_string_lossy().to_string();
+        let mut manifest =
+            CheckpointManifest::from_report(&sample_report(), &[LayerKind::Dense(1)]);
+        manifest.fmean = vec![1.5, -2.0];
+        manifest.fstd = vec![0.5, 3.0];
+        save_checkpoint_manifest(&ckpt, &manifest).expect("write manifest");
+
+        let stats = load_checkpoint_stats(&ckpt)
+            .expect("read stats")
+            .expect("stats present");
+        assert_eq!(stats.feature_names, manifest.feature_names);
+        assert_eq!(stats.fmean, vec![1.5, -2.0]);
+        assert_eq!(stats.fstd, vec![0.5, 3.0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_stats_absent_for_legacy_manifest() {
+        let dir = temp_dir("stats_legacy");
+        let ckpt = dir.join("Legacy.json").to_string_lossy().to_string();
+        // `from_report` leaves the stats empty — a pre-#165 manifest.
+        let manifest = CheckpointManifest::from_report(&sample_report(), &[LayerKind::Dense(1)]);
+        save_checkpoint_manifest(&ckpt, &manifest).expect("write manifest");
+
+        assert_eq!(load_checkpoint_stats(&ckpt).expect("no error"), None);
+        assert_eq!(
+            load_checkpoint_stats(&dir.join("Absent.json").to_string_lossy()),
+            Ok(None)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_stats_reject_inconsistent_lengths() {
+        let dir = temp_dir("stats_bad");
+        let ckpt = dir.join("Bad.json").to_string_lossy().to_string();
+        let mut manifest =
+            CheckpointManifest::from_report(&sample_report(), &[LayerKind::Dense(1)]);
+        manifest.fmean = vec![0.0, 1.0];
+        manifest.fstd = vec![1.0];
+        save_checkpoint_manifest(&ckpt, &manifest).expect("write manifest");
+
+        let err = load_checkpoint_stats(&ckpt).expect_err("length mismatch must fail");
+        assert!(
+            err.contains("inconsistent") || err.contains("일치"),
+            "{err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn train_persists_standardization_stats_in_manifest() {
+        use polars::prelude::*;
+        let frame = df!("x" => [0.0, 2.0, 4.0, 6.0], "y" => [1.0, 3.0, 5.0, 7.0]).unwrap();
+        let config = TrainConfig {
+            target: "y".into(),
+            epochs: 1,
+            ..Default::default()
+        };
+        let model_name = "stats_manifest_165";
+        let trained = train(&frame, model_name, &[LayerKind::Dense(1)], &config).unwrap();
+
+        let stats = load_checkpoint_stats(&trained.report.checkpoint_path)
+            .expect("read stats")
+            .expect("stats persisted by train()");
+        assert_eq!(stats.feature_names, trained.feature_names);
+        assert_eq!(stats.fmean, trained.fmean);
+        assert_eq!(stats.fstd, trained.fstd);
+        assert_eq!(stats.fmean, vec![3.0]);
+
+        let _ = std::fs::remove_file(&trained.report.checkpoint_path);
+        let _ = std::fs::remove_file(manifest_path(&trained.report.checkpoint_path));
     }
 
     // ── Artifact cache key (D1/D2 predict caching) ──────────────────────────
