@@ -229,6 +229,8 @@ fn generate_rust_src(
         out.push_str(&emit_extract_xy_fn());
         out.push('\n');
         if program_has_sweep(program) {
+            out.push_str(&emit_make_both_tensors_fn());
+            out.push('\n');
             out.push_str(&emit_dl_metrics_fn());
             out.push('\n');
             out.push_str(&emit_dl_sweep_helpers_fn());
@@ -1426,19 +1428,20 @@ fn xz_anyvalue_f32(v: AnyValue) -> f32 {
     }
 }
 
-/// Slices a batch into (feature tensor, label tensor).
-fn make_both_tensors(
+/// Gathers rows by explicit index (the epoch-shuffled batch order), mirroring
+/// `xazz-exec`'s `make_batch` over a shuffled index list so emitted training
+/// reproduces the runtime batch order.
+fn make_indexed_tensors(
     xs: &[f32],
     ys: &[f32],
     feature_count: usize,
-    start: usize,
-    end: usize,
+    idx: &[usize],
     device: &Device<TrainBackend>,
 ) -> (Tensor<TrainBackend, 2>, Tensor<TrainBackend, 2>) {
-    let b = end - start;
+    let b = idx.len();
     let mut xv = Vec::with_capacity(b * feature_count);
     let mut yv = Vec::with_capacity(b);
-    for i in start..end {
+    for &i in idx {
         for j in 0..feature_count {
             xv.push(xs[i * feature_count + j]);
         }
@@ -1487,6 +1490,36 @@ fn xz_regression_metrics(preds: &[f32], targets: &[f32]) -> (f64, f64) {
         0.0
     };
     (mae, r2)
+}
+"#
+    .to_string()
+}
+
+/// Emitted contiguous-range batch slicer used by the sweep path for validation
+/// and full-set evaluation (training batches use the indexed helper). Kept
+/// sweep-only so non-sweep programs do not carry an unused helper.
+fn emit_make_both_tensors_fn() -> String {
+    r#"/// Slices a contiguous row range into (feature tensor, label tensor).
+fn make_both_tensors(
+    xs: &[f32],
+    ys: &[f32],
+    feature_count: usize,
+    start: usize,
+    end: usize,
+    device: &Device<TrainBackend>,
+) -> (Tensor<TrainBackend, 2>, Tensor<TrainBackend, 2>) {
+    let b = end - start;
+    let mut xv = Vec::with_capacity(b * feature_count);
+    let mut yv = Vec::with_capacity(b);
+    for i in start..end {
+        for j in 0..feature_count {
+            xv.push(xs[i * feature_count + j]);
+        }
+        yv.push(ys[i]);
+    }
+    let x = Tensor::<TrainBackend, 2>::from_data(TensorData::new(xv, [b, feature_count]), device);
+    let y = Tensor::<TrainBackend, 2>::from_data(TensorData::new(yv, [b, 1]), device);
+    (x, y)
 }
 "#
     .to_string()
@@ -1646,12 +1679,21 @@ fn emit_dl_train_call(
 
         let train_n = n - ((n as f64 * {val_split}) as usize);
         for epoch in 0..{epochs} {{
+            // Deterministic epoch shuffle (same LCG as xazz-exec) so emitted
+            // training reproduces the runtime batch order.
+            let mut order: Vec<usize> = (0..train_n).collect();
+            let mut seed = epoch as u64 + 1;
+            for i in (1..order.len()).rev() {{
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let j = (seed >> 33) as usize % (i + 1);
+                order.swap(i, j);
+            }}
             let mut loss_sum = 0f32;
             let mut steps = 0usize;
-            for b in 0..((train_n + {batch_size} - 1) / {batch_size}) {{
-                let start = b * {batch_size};
-                let end = ((b + 1) * {batch_size}).min(train_n);
-                let (x, y) = make_both_tensors(&xs, &ys, feature_count, start, end, &device);
+            for chunk in order.chunks({batch_size}) {{
+                let (x, y) = make_indexed_tensors(&xs, &ys, feature_count, chunk, &device);
                 let out = model.forward(x);
                 let loss = ((out - y).powf_scalar(2.0)).mean();
                 let lv = loss.clone().into_data().to_vec::<f32>().unwrap_or_default()[0];
@@ -1904,12 +1946,21 @@ fn emit_dl_sweep_call(
             let mut best_val_loss = f64::INFINITY;
             let mut epochs_no_improve = 0usize;
             for epoch in 0..epochs {{
+                // Deterministic epoch shuffle (same LCG as xazz-exec) so emitted
+                // training reproduces the runtime batch order.
+                let mut order: Vec<usize> = (0..train_n).collect();
+                let mut seed = epoch as u64 + 1;
+                for i in (1..order.len()).rev() {{
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let j = (seed >> 33) as usize % (i + 1);
+                    order.swap(i, j);
+                }}
                 let mut loss_sum = 0f32;
                 let mut steps = 0usize;
-                for b in 0..((train_n + batch_size - 1) / batch_size) {{
-                    let start = b * batch_size;
-                    let end = ((b + 1) * batch_size).min(train_n);
-                    let (x, y) = make_both_tensors(&xs, &ys, feature_count, start, end, &device);
+                for chunk in order.chunks(batch_size) {{
+                    let (x, y) = make_indexed_tensors(&xs, &ys, feature_count, chunk, &device);
                     let out = model.forward(x);
                     let loss = ((out - y).powf_scalar(2.0)).mean();
                     let lv = loss.clone().into_data().to_vec::<f32>().unwrap_or_default()[0];
@@ -3012,6 +3063,45 @@ mod tests {
         assert!(
             out.contains("\"feature_names\": feature_names"),
             "특성 이름 직렬화 누락: {out}"
+        );
+    }
+
+    /// Generated training must shuffle the batch order per epoch with the same
+    /// deterministic LCG as `xazz-exec`, so emitted code reproduces the runtime
+    /// training order for both single and sweep runs.
+    #[test]
+    fn emit_rust_train_epoch_shuffle_parity() {
+        let nonsweep = emit(
+            "type S = { a: float, y: float };
+             model M { Dense(4) -> Dense(1) }
+             v data = load(\"x.csv\") :: S |> train(M, target: \"y\", epochs: 3);",
+        );
+        assert!(
+            nonsweep.contains("fn make_indexed_tensors("),
+            "indexed batch helper 누락: {nonsweep}"
+        );
+        assert!(
+            nonsweep.contains(".wrapping_mul(6364136223846793005)"),
+            "epoch shuffle LCG 누락: {nonsweep}"
+        );
+        assert!(
+            nonsweep.contains("for chunk in order.chunks("),
+            "셔플 순서 기반 배치 누락: {nonsweep}"
+        );
+
+        let sweep = emit(
+            "type S = { a: float, y: float };
+             model M { Dense(4) -> Dense(1) }
+             v data = load(\"x.csv\") :: S
+                 |> train(M, target: \"y\", epochs: [3, 5], lr: [0.01, 0.001]);",
+        );
+        assert!(
+            sweep.contains("let mut order: Vec<usize> = (0..train_n).collect();"),
+            "스윕 epoch shuffle 누락: {sweep}"
+        );
+        assert!(
+            sweep.contains("make_indexed_tensors(&xs, &ys, feature_count, chunk, &device)"),
+            "스윕 indexed batch 누락: {sweep}"
         );
     }
 
