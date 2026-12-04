@@ -36,6 +36,27 @@ const DEFAULT_BATCH_SIZE: usize = 32;
 /// validation split ratio upper bound (the clamp in generated code).
 const MAX_VALIDATION_SPLIT: f64 = 0.9;
 
+// ── shared Cargo.toml / runtime-file strings ────────────────────────────────
+// The generated file header (`generate_rust_src`) and the `emit rust` console
+// hint (`usage_hint`) both list the same dependencies and runtime files. Keep
+// the version-bearing lines in one place so a version bump cannot drift between
+// the two surfaces.
+/// Base Polars dependency line (no comment/indent prefix).
+const DEP_POLARS: &str =
+    "polars      = { version = \"0.53\", features = [\"lazy\", \"csv\", \"mode\"] }";
+/// CSV encoding dependency line.
+const DEP_ENCODING_RS: &str = "encoding_rs = \"0.8\"";
+/// Burn dependency line (DL programs only).
+const DEP_BURN: &str = "burn        = { version = \"0.21\", default-features = false, features = [\"std\", \"autodiff\"] }";
+/// Burn ndarray backend dependency line (DL programs only).
+const DEP_BURN_NDARRAY: &str = "burn-ndarray = { version = \"0.21\", default-features = false, features = [\"std\", \"burn-autodiff\"] }";
+/// serde_json dependency line (DL programs only).
+const DEP_SERDE_JSON: &str = "serde_json   = \"1.0\"";
+/// Burn checkpoint runtime file written by `train()` and read by `predict()`.
+const CHECKPOINT_FILE: &str = "checkpoints/<Model>.json";
+/// Feature-order + z-score stats sidecar written by `train()`, read by `predict()`.
+const STATS_FILE: &str = "checkpoints/<Model>.stats.json";
+
 /// Human-readable `load()` option suffix for comments, e.g. `, sep: ";", header: false`.
 fn load_options_comment(options: &LoadOptions) -> String {
     let mut parts = Vec::new();
@@ -67,14 +88,12 @@ fn usage_hint(program: &Program, out_path: &str) -> String {
     s.push_str("  1) 새 Rust 프로젝트 생성:\n");
     s.push_str("       cargo new my_analysis && cd my_analysis\n");
     s.push_str("  2) Cargo.toml 에 의존성 추가:\n");
-    s.push_str(
-        "       polars      = { version = \"0.53\", features = [\"lazy\", \"csv\", \"mode\"] }\n",
-    );
-    s.push_str("       encoding_rs = \"0.8\"\n");
+    s.push_str(&format!("       {}\n", DEP_POLARS));
+    s.push_str(&format!("       {}\n", DEP_ENCODING_RS));
     if program_has_dl(program) {
-        s.push_str("       burn        = { version = \"0.21\", default-features = false, features = [\"std\", \"autodiff\"] }\n");
-        s.push_str("       burn-ndarray = { version = \"0.21\", default-features = false, features = [\"std\", \"burn-autodiff\"] }\n");
-        s.push_str("       serde_json   = \"1.0\"\n");
+        s.push_str(&format!("       {}\n", DEP_BURN));
+        s.push_str(&format!("       {}\n", DEP_BURN_NDARRAY));
+        s.push_str(&format!("       {}\n", DEP_SERDE_JSON));
     }
     s.push_str(&format!(
         "  3) {} 를 src/main.rs 로 복사 후 실행:\n",
@@ -82,7 +101,10 @@ fn usage_hint(program: &Program, out_path: &str) -> String {
     ));
     s.push_str("       cargo run\n");
     if program_has_dl(program) {
-        s.push_str("  * 런타임 파일: checkpoints/<Model>.json 과 checkpoints/<Model>.stats.json 을 바이너리 옆에 두세요 (train() 이 생성).\n");
+        s.push_str(&format!(
+            "  * 런타임 파일: {} 과 {} 을 바이너리 옆에 두세요 (train() 이 생성).\n",
+            CHECKPOINT_FILE, STATS_FILE
+        ));
         if program_has_predict(program) {
             s.push_str(
                 "    predict() 는 두 파일이 모두 필요합니다 — 먼저 학습 파이프라인을 실행하세요.\n",
@@ -187,18 +209,22 @@ fn generate_rust_src(
     out.push_str(&format!("// Source: {}\n", source_path));
     out.push_str("//\n");
     out.push_str("// [required Cargo.toml dependencies]\n");
-    out.push_str(
-        "//   polars      = { version = \"0.53\", features = [\"lazy\", \"csv\", \"mode\"] }\n",
-    );
-    out.push_str("//   encoding_rs = \"0.8\"\n");
+    out.push_str(&format!("//   {}\n", DEP_POLARS));
+    out.push_str(&format!("//   {}\n", DEP_ENCODING_RS));
     if program_has_dl(program) {
-        out.push_str("//   burn        = { version = \"0.21\", default-features = false, features = [\"std\", \"autodiff\"] }\n");
-        out.push_str("//   burn-ndarray = { version = \"0.21\", default-features = false, features = [\"std\", \"burn-autodiff\"] }\n");
-        out.push_str("//   serde_json   = \"1.0\"\n");
+        out.push_str(&format!("//   {}\n", DEP_BURN));
+        out.push_str(&format!("//   {}\n", DEP_BURN_NDARRAY));
+        out.push_str(&format!("//   {}\n", DEP_SERDE_JSON));
         out.push_str("//\n");
         out.push_str("// [runtime files]\n");
-        out.push_str("//   checkpoints/<Model>.json        — Burn checkpoint saved by train()\n");
-        out.push_str("//   checkpoints/<Model>.stats.json  — feature order + z-score stats; written by train(), read by predict()\n");
+        out.push_str(&format!(
+            "//   {}        — Burn checkpoint saved by train()\n",
+            CHECKPOINT_FILE
+        ));
+        out.push_str(&format!(
+            "//   {}  — feature order + z-score stats; written by train(), read by predict()\n",
+            STATS_FILE
+        ));
         if program_has_predict(program) {
             out.push_str("//   predict() needs both files present — run the training pipeline first (or copy checkpoints/ next to the binary).\n");
         }
