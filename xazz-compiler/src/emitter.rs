@@ -254,9 +254,11 @@ fn generate_rust_src(
         }
         out.push_str(&emit_extract_xy_fn());
         out.push('\n');
-        if program_has_sweep(program) {
+        if program_has_sweep(program) || program_has_validation_split(program) {
             out.push_str(&emit_make_both_tensors_fn());
             out.push('\n');
+        }
+        if program_has_sweep(program) {
             out.push_str(&emit_dl_metrics_fn());
             out.push('\n');
             out.push_str(&emit_dl_sweep_helpers_fn());
@@ -1073,6 +1075,23 @@ fn program_has_sweep(program: &Program) -> bool {
     })
 }
 
+/// Returns whether any non-sweep `train(...)` in the script holds out a
+/// validation split, so the emitted code needs the contiguous-range batch slicer
+/// (`make_both_tensors`) to compute its per-epoch validation loss (D3 parity with
+/// `xazz-exec`). Sweeps always need the helper too, which [`program_has_sweep`]
+/// already covers; keeping this separate avoids emitting it for programs that
+/// never reference it (no unused-item warnings).
+fn program_has_validation_split(program: &Program) -> bool {
+    program.stmts.iter().any(|s| match s {
+        Stmt::TrainStmt { config, .. } => config.validation_split.is_some_and(|v| v > 0.0),
+        Stmt::VarDecl { ops, .. } => ops.iter().any(|op| match op {
+            PipelineOp::Train { config, .. } => config.validation_split.is_some_and(|v| v > 0.0),
+            _ => false,
+        }),
+        _ => false,
+    })
+}
+
 /// Burn import block.
 fn emit_burn_imports() -> String {
     r#"use burn::{
@@ -1637,6 +1656,12 @@ fn emit_dl_train_call(
         .validation_split
         .unwrap_or(0.0)
         .clamp(0.0, MAX_VALIDATION_SPLIT);
+    // Early stopping is only meaningful with a validation split; `0` disables it,
+    // mirroring `xazz-exec`'s `early_stopping_patience.filter(|p| *p > 0)`.
+    let patience_expr = match config.early_stopping_patience {
+        Some(p) if p > 0 => format!("Some({p})"),
+        _ => "None".to_string(),
+    };
 
     // Embedding-first models consume raw category indices; skip z-score normalization.
     let xs_norm = if embedding_input {
@@ -1663,6 +1688,71 @@ fn emit_dl_train_call(
     if config.is_sweep() {
         return emit_dl_sweep_call(source_var, model_name, config, &xs_norm, val_split);
     }
+
+    // Validation-loss tracking + early stopping are emitted only when a
+    // validation split is present: a program without one must not reference the
+    // `make_both_tensors` helper, which stays off its generated code (same
+    // unused-helper policy as the sweep-only helpers).
+    let has_validation = val_split > 0.0;
+    let split_setup = if has_validation {
+        format!(
+            r#"        // Validation split drives per-epoch val_loss + early stopping (D3),
+        // mirroring xazz-exec's single-run training loop.
+        let val_n = (n as f64 * {val_split}) as usize;
+        let train_n = n - val_n;
+        let patience: Option<usize> = {patience_expr};
+        let mut best_val_loss = f64::INFINITY;
+        let mut best_epoch: usize = 0;
+        let mut epochs_no_improve = 0usize;"#
+        )
+    } else {
+        "        let train_n = n;".to_string()
+    };
+    let epoch_tail = if has_validation {
+        format!(
+            r#"            // Validation loss + early stopping (D3): track the best val_loss
+            // and count epochs without improvement, matching xazz-exec.
+            let mut final_val_loss: Option<f64> = None;
+            if val_n > 0 {{
+                let (x, y) = make_both_tensors(&xs, &ys, feature_count, train_n, n, &device);
+                let vout = model.forward(x);
+                let vloss = ((vout - y).powf_scalar(2.0)).mean();
+                final_val_loss = vloss.into_data().to_vec::<f32>().map(|v| v[0] as f64).ok();
+            }}
+            if let Some(v) = final_val_loss {{
+                if v < best_val_loss {{
+                    best_val_loss = v;
+                    best_epoch = epoch + 1;
+                    epochs_no_improve = 0;
+                }} else {{
+                    epochs_no_improve += 1;
+                }}
+            }}
+            let val_line = final_val_loss
+                .map(|v| format!("  val_loss = {{v:.6}}"))
+                .unwrap_or_default();
+            println!(
+                "[Epoch {{epoch:>3}}/{{}}]  train_loss = {{:.6}}{{}}",
+                {epochs}, train_loss, val_line
+            );
+            if let Some(p) = patience {{
+                if val_n > 0 && epochs_no_improve >= p {{
+                    println!(
+                        "[xazz] early stop: no val_loss improvement for {{}} epoch(s); best epoch {{}} (val_loss = {{:.6}})",
+                        p, best_epoch, best_val_loss
+                    );
+                    break;
+                }}
+            }}"#
+        )
+    } else {
+        format!(
+            r#"            println!(
+                "[Epoch {{epoch:>3}}/{{}}]  train_loss = {{:.6}}",
+                {epochs}, train_loss
+            );"#
+        )
+    };
 
     format!(
         r#"    // ── Deep Learning: run {source_var} |> train({model_name}, target: "{target}") ──────
@@ -1707,7 +1797,7 @@ fn emit_dl_train_call(
         let mut model = {model_name}::<TrainBackend>::new(&device, feature_count);
         let mut optim = AdamConfig::new().init::<TrainBackend, _>();
 
-        let train_n = n - ((n as f64 * {val_split}) as usize);
+{split_setup}
         for epoch in 0..{epochs} {{
             // Deterministic epoch shuffle (same LCG as xazz-exec) so emitted
             // training reproduces the runtime batch order.
@@ -1733,11 +1823,8 @@ fn emit_dl_train_call(
                 loss_sum += lv;
                 steps += 1;
             }}
-            println!(
-                "[Epoch {{epoch:>3}}/{{}}]  train_loss(MSE) = {{:.6}}",
-                {epochs},
-                if steps > 0 {{ loss_sum / steps as f32 }} else {{ 0.0 }}
-            );
+            let train_loss = if steps > 0 {{ loss_sum / steps as f32 }} else {{ f32::NAN }};
+{epoch_tail}
         }}
 
         let valid = model.valid();
@@ -2932,6 +3019,70 @@ mod tests {
         assert!(
             out.contains("let patience: Option<usize> = None;"),
             "patience 비활성 emit 누락: {out}"
+        );
+    }
+
+    /// Single (non-sweep) train: `validation_split:` + `patience:` emit the same
+    /// per-epoch val_loss tracking and early stopping as the sweep path and
+    /// `xazz-exec` (D3 parity). The contiguous-range slicer must be emitted too.
+    #[test]
+    fn emit_rust_single_train_early_stopping_patience() {
+        let out = emit(
+            "type S = { a: float, y: float };
+             model M { Dense(4) -> Dense(1) }
+             v data = load(\"x.csv\") :: S
+                 |> train(M, target: \"y\", epochs: 3, validation_split: 0.2, patience: 3);",
+        );
+        assert!(
+            out.contains("let val_n = (n as f64 * 0.2) as usize;"),
+            "단일 학습 검증 분할 emit 누락: {out}"
+        );
+        assert!(
+            out.contains("let patience: Option<usize> = Some(3);"),
+            "단일 학습 patience emit 누락: {out}"
+        );
+        assert!(
+            out.contains("if val_n > 0 && epochs_no_improve >= p"),
+            "단일 학습 조기 종료 조건 누락: {out}"
+        );
+        assert!(
+            out.contains("final_val_loss = vloss.into_data().to_vec::<f32>()"),
+            "단일 학습 검증 손실 계산 누락: {out}"
+        );
+        assert!(
+            out.contains("val_loss = {v:.6}"),
+            "단일 학습 에폭별 val_loss 출력 누락: {out}"
+        );
+        assert!(
+            out.contains("fn make_both_tensors("),
+            "검증 배치 헬퍼 누락: {out}"
+        );
+        assert!(
+            !out.contains("struct XzSweepRow"),
+            "단일 학습에 스윕 헬퍼가 emit됨: {out}"
+        );
+    }
+
+    /// A single train without a validation split must not carry the
+    /// validation-only block or the `make_both_tensors` helper (no unused items).
+    #[test]
+    fn emit_rust_single_train_without_validation_omits_val_block() {
+        let out = emit(
+            "type S = { a: float, y: float };
+             model M { Dense(4) -> Dense(1) }
+             v data = load(\"x.csv\") :: S |> train(M, target: \"y\", epochs: 3);",
+        );
+        assert!(
+            out.contains("let train_n = n;"),
+            "검증 없는 단일 학습 train_n emit 누락: {out}"
+        );
+        assert!(
+            !out.contains("fn make_both_tensors("),
+            "검증 없는 단일 학습에 make_both_tensors가 emit됨: {out}"
+        );
+        assert!(
+            !out.contains("best_val_loss"),
+            "검증 없는 단일 학습에 val_loss 추적이 emit됨: {out}"
         );
     }
 
