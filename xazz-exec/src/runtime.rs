@@ -1929,6 +1929,23 @@ fn handle_model_decl(name: &str, layers: &[LayerKind]) {
     );
 }
 
+/// Split-preferred MAE/R² display cells for the sweep table (D3): the validation
+/// value when a split is configured, else the training value. Non-finite values
+/// (classification sweeps) render as `-`.
+fn sweep_metric_cells(combo: &crate::dl::SweepCombo) -> (String, String) {
+    let cell = |value: f64| {
+        if value.is_finite() {
+            format!("{value:.6}")
+        } else {
+            "-".to_string()
+        }
+    };
+    (
+        cell(combo.val_mae.unwrap_or(combo.train_mae)),
+        cell(combo.val_r2.unwrap_or(combo.train_r2)),
+    )
+}
+
 /// Prints a hyperparameter sweep table (D3) — one row per combination plus the winner.
 fn print_sweep_report(report: &crate::dl::SweepReport) {
     println!("{}", "─".repeat(60));
@@ -1960,13 +1977,15 @@ fn print_sweep_report(report: &crate::dl::SweepReport) {
         tiebreak
     );
     println!(
-        "  {:>3}  {:>6}  {:>7}  {:>10}  {:>12}  {:>10}  {:>10}",
+        "  {:>3}  {:>6}  {:>7}  {:>10}  {:>12}  {:>12}  {:>12}  {:>10}  {:>10}",
         "#",
         tr("epochs", "에폭"),
         tr("batch", "배치"),
         tr("lr", "학습률"),
         tr("val loss", "검증 손실"),
         tr("train loss", "학습 손실"),
+        "MAE",
+        "R²",
         tr("metric", "지표")
     );
     for (i, c) in report.combos.iter().enumerate() {
@@ -1980,10 +1999,21 @@ fn print_sweep_report(report: &crate::dl::SweepReport) {
         } else {
             -score
         };
+        // Split-preferred MAE/R², matching the sweep `metric` column (D3).
+        let (mae, r2) = sweep_metric_cells(c);
         let mark = if i == report.best_index { " ★" } else { "" };
         println!(
-            "  {:>3}  {:>6}  {:>7}  {:>10.6}  {:>12}  {:>10.6}  {:>10.6}{}",
-            i, c.epochs, c.batch_size, c.learning_rate, val, c.final_train_loss, metric_value, mark
+            "  {:>3}  {:>6}  {:>7}  {:>10.6}  {:>12}  {:>12.6}  {:>12}  {:>10}  {:>10.6}{}",
+            i,
+            c.epochs,
+            c.batch_size,
+            c.learning_rate,
+            val,
+            c.final_train_loss,
+            mae,
+            r2,
+            metric_value,
+            mark
         );
         if c.stopped_early {
             println!(
@@ -2505,5 +2535,63 @@ mod load_cache_tests {
         // Distinct options → distinct key → cache miss (the file still exists here).
         load_small_source_cached(&mut cache, &p, &custom).expect("custom load");
         assert_eq!(cache.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod sweep_report_tests {
+    use super::sweep_metric_cells;
+    use crate::dl::SweepCombo;
+
+    fn combo(
+        train_mae: f64,
+        val_mae: Option<f64>,
+        train_r2: f64,
+        val_r2: Option<f64>,
+    ) -> SweepCombo {
+        SweepCombo {
+            epochs: 1,
+            batch_size: 1,
+            learning_rate: 0.01,
+            final_train_loss: 0.0,
+            final_val_loss: None,
+            stopped_early: false,
+            best_epoch: 0,
+            train_mae,
+            val_mae,
+            train_r2,
+            val_r2,
+            embedding_out_of_range: 0,
+            embedding_non_integer: 0,
+            classification: None,
+            validation_classification: None,
+            selected: false,
+        }
+    }
+
+    /// The table cells prefer the validation split when present, else training.
+    #[test]
+    fn sweep_metric_cells_prefer_validation_split() {
+        let with_split = combo(1.5, Some(2.5), 0.4, Some(0.6));
+        assert_eq!(
+            sweep_metric_cells(&with_split),
+            ("2.500000".into(), "0.600000".into())
+        );
+
+        let no_split = combo(1.5, None, 0.4, None);
+        assert_eq!(
+            sweep_metric_cells(&no_split),
+            ("1.500000".into(), "0.400000".into())
+        );
+    }
+
+    /// Classification sweeps carry no regression metrics, rendered as `-`.
+    #[test]
+    fn sweep_metric_cells_render_non_finite_as_dash() {
+        let classification = combo(f64::NAN, None, f64::NAN, None);
+        assert_eq!(
+            sweep_metric_cells(&classification),
+            ("-".into(), "-".into())
+        );
     }
 }

@@ -1564,6 +1564,10 @@ struct XzSweepRow {
     score: f64,
     final_train_loss: f64,
     final_val_loss: Option<f64>,
+    /// Split-preferred MAE (validation when a split is set, else training) — D3.
+    mae: f64,
+    /// Split-preferred R² (validation when a split is set, else training) — D3.
+    r2: f64,
     metric_value: f64,
     selected: bool,
 }
@@ -2056,6 +2060,9 @@ fn emit_dl_sweep_call(
                 "r2" => if val_n > 0 {{ val_r2 }} else {{ train_r2 }},
                 _ => final_val_loss.unwrap_or(final_train_loss),
             }};
+            // Split-preferred MAE/R² columns for the sweep table (D3).
+            let mae = if val_n > 0 {{ val_mae }} else {{ train_mae }};
+            let r2 = if val_n > 0 {{ val_r2 }} else {{ train_r2 }};
 
             let valid = model.valid();
             let recorder = PrettyJsonFileRecorder::<FullPrecisionSettings>::new();
@@ -2075,6 +2082,8 @@ fn emit_dl_sweep_call(
                 score,
                 final_train_loss,
                 final_val_loss,
+                mae,
+                r2,
                 metric_value,
                 selected: false,
             }});
@@ -2122,18 +2131,28 @@ fn emit_dl_sweep_call(
             sort
         );
         println!(
-            "  {{:>3}}  {{:>6}}  {{:>7}}  {{:>10}}  {{:>12}}  {{:>12}}  {{:>10}}",
-            "no", "epochs", "batch", "lr", "val loss", "train loss", "metric"
+            "  {{:>3}}  {{:>6}}  {{:>7}}  {{:>10}}  {{:>12}}  {{:>12}}  {{:>12}}  {{:>10}}  {{:>10}}",
+            "no", "epochs", "batch", "lr", "val loss", "train loss", "MAE", "R²", "metric"
         );
         for (i, r) in rows.iter().enumerate() {{
             let val = r
                 .final_val_loss
                 .map(|v| format!("{{v:.6}}"))
                 .unwrap_or_else(|| "-".to_string());
+            let mae = if r.mae.is_finite() {{
+                format!("{{:.6}}", r.mae)
+            }} else {{
+                "-".to_string()
+            }};
+            let r2 = if r.r2.is_finite() {{
+                format!("{{:.6}}", r.r2)
+            }} else {{
+                "-".to_string()
+            }};
             let mark = if r.selected {{ " ★" }} else {{ "" }};
             println!(
-                "  {{:>3}}  {{:>6}}  {{:>7}}  {{:>10.6}}  {{:>12}}  {{:>12.6}}  {{:>10.6}}{{}}",
-                i, r.epochs, r.batch_size, r.lr, val, r.final_train_loss, r.metric_value, mark
+                "  {{:>3}}  {{:>6}}  {{:>7}}  {{:>10.6}}  {{:>12}}  {{:>12.6}}  {{:>12}}  {{:>10}}  {{:>10.6}}{{}}",
+                i, r.epochs, r.batch_size, r.lr, val, r.final_train_loss, mae, r2, r.metric_value, mark
             );
         }}
         if let Some(best) = rows.iter().find(|r| r.selected) {{
@@ -2868,6 +2887,36 @@ mod tests {
         assert!(
             out.contains("train_loss = {:.6}{}"),
             "에폭 출력이 train_loss/val_loss 형식이 아님: {out}"
+        );
+    }
+
+    /// D3 sweep: the emitted report table carries split-preferred MAE/R² columns
+    /// alongside val/train loss and the selected metric, mirroring the runtime
+    /// `print_sweep_report` table.
+    #[test]
+    fn emit_rust_sweep_table_shows_mae_and_r2_columns() {
+        let out = emit(
+            "type S = { a: float, y: float };
+             model M { Dense(4) -> Dense(1) }
+             v data = load(\"x.csv\") :: S;
+             run data |> train(M, target: \"y\", epochs: [3, 5], validation_split: 0.2);",
+        );
+        assert!(
+            out.contains("\"MAE\", \"R²\", \"metric\""),
+            "MAE/R² 표 헤더 누락: {out}"
+        );
+        assert!(
+            out.contains("mae: f64,") && out.contains("r2: f64,"),
+            "XzSweepRow에 mae/r2 필드 누락: {out}"
+        );
+        assert!(
+            out.contains("let mae = if val_n > 0 { val_mae } else { train_mae };")
+                && out.contains("let r2 = if val_n > 0 { val_r2 } else { train_r2 };"),
+            "분할 우선 MAE/R² 계산 누락: {out}"
+        );
+        assert!(
+            out.contains("r.mae.is_finite()") && out.contains("r.r2.is_finite()"),
+            "MAE/R² 비유한 폴백 누락: {out}"
         );
     }
 
