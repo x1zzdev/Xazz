@@ -1,9 +1,9 @@
-# Server reference — environment variables
+# Server reference — environment variables and HTTP API
 
 `xazz-server` powers the REST API and the browser Visual IDE. This page is the
-canonical reference for the environment variables the server process reads.
-Container-specific defaults (ports, volumes, image paths) live in
-[Docker](DOCKER.md); the security endpoints and their payloads live in
+canonical reference for the environment variables the server process reads and
+for the HTTP API route table. Container-specific defaults (ports, volumes, image
+paths) live in [Docker](DOCKER.md); the security gate rules and payloads live in
 [Security guardrail](SECURITY_GUARDRAIL.md).
 
 Unset variables fall back to the defaults below. The server binds loopback by
@@ -70,4 +70,57 @@ variables also apply to server-initiated runs. See
 [GPU & ONNX backends](GPU_BACKENDS.md) for `XAZZ_BACKEND`, `XAZZ_DEVICE`, and
 `XAZZ_LOG`, [Security guardrail](SECURITY_GUARDRAIL.md) for `XAZZ_POLICY_PATH`
 and the `XAZZ_SLM_*` hook, and [Data source connectors](CONNECTORS.md) for
-`XAZZ_STREAMING`.
+`XAZZ_STREAMING`. The server itself sets `XAZZ_RESOURCE_TELEMETRY=1` on each run
+so the CLI relays `[xazz:resources]` telemetry (issue #128); it is not meant to
+be set by operators.
+
+## HTTP API
+
+The route reference for `xazz-server`. Authentication, the `X-Xazz-Tenant` /
+`X-Xazz-Actor` headers, the single-token mode, and CORS behavior are described in
+[Authentication](#authentication) above; every tenant-scoped route resolves the
+tenant from the request and only ever returns that tenant's data. The security
+gate endpoints' rules and payloads are detailed in
+[Security guardrail](SECURITY_GUARDRAIL.md).
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/execute` | Execute a `.xzz` program — **422** + report on violation |
+| `POST` | `/schema` | Multipart CSV upload (`file` field); infers and returns a schema (**413** above the size cap) |
+| `GET` | `/health` | Liveness probe: `{ status, version, timestamp }` |
+| `POST` | `/catalog` | Compile the code and return the pipeline catalog + column lineage (**422** on compile error) |
+| `GET` | `/security/policy` | Active policy + sLM config |
+| `PUT` / `DELETE` | `/security/policy` | Install / remove the authenticated tenant's policy pack |
+| `POST` | `/security/policy/check` | Inspect only, no execution (200 even on violation) |
+| `GET` | `/security/policy/history` | Tenant policy-pack change history (`?cursor=` / `?limit=`) |
+| `GET` / `PUT` / `DELETE` | `/security/policy/history/ttl` | Effective policy-history retention window (`PUT` sets a tenant override, `DELETE` clears it) |
+| `GET` | `/security/policy/history/ttl/history` | Retention-window override change history |
+| `POST` | `/security/remediate` | Remediated code + violation report |
+| `POST` | `/security/audit` | Hash a code string and append it to the audit log (`{ hash, algorithm, timestamp, code_length, index, record_hash }`) |
+| `POST` | `/security/verify` | Check `sha256(code) == hash` and whether that hash is in the log (proof of audit, not of execution) |
+| `GET` | `/security/audit/log` | Entire audit log (`{ count, records }`) |
+| `GET` | `/security/audit/log/{hash}` | Records matching a code hash (**404** when none) |
+| `GET` | `/security/audit/chain` | Verify the hash-chain (`{ intact, records }`) |
+| `POST` | `/security/inference/check` | Runtime output gate: scan a generated response and record the prompt/response hashes as audit evidence |
+| `GET` | `/runs` | The tenant's recent runs, newest first (default cap 50) |
+| `GET` | `/runs/{id}` | One run by id, tenant-scoped (**404** when absent) |
+| `GET` | `/runs/{id}/resources` | Persisted resource telemetry; `{ available, resources }` or `{ available: false, reason }` |
+| `GET` | `/runs/{id}/prediction` | Persisted predict (embedding) diagnostics; `{ available, prediction }` or `{ available: false, reason }` |
+| `GET` | `/runs/{id}/training` | Persisted training report; `{ available, training }` or `{ available: false, reason }` |
+| `GET` | `/dp/budget` | Tenant ε/δ budget status: spent/remaining, in-flight reservations, effective window (`window_source: "tenant" \| "global"`) |
+| `POST` | `/dp/budget/reset` | Zero the tenant's accrued DP spend (audited; admins may delegate via `X-Xazz-Actor`) |
+| `GET` | `/dp/budget/history` | DP budget reset history (`?limit=` / `?offset=` / `?cursor=`) |
+| `PUT` / `DELETE` | `/dp/budget/window` | Set / clear a per-tenant rolling budget window (`window_secs`; `0` disables) |
+| `GET` | `/dp/budget/window/history` | Window-override change history (`?limit=` / `?offset=` / `?cursor=`) |
+
+> `/actor` and `/tenant` are test-only probes that assert the request extensions
+> (`Actor`, tenant) are populated; they are not registered on the production
+> router and are not part of the public API.
+
+History endpoints — `/security/policy/history`, `/security/policy/history/ttl/history`,
+`/dp/budget/history`, and `/dp/budget/window/history` — share one pagination contract.
+`?limit=` (default 100, clamped to 500) and `?offset=` page the newest-first list;
+`?cursor=<id>` pages by id instead (returns rows with `id < cursor`) and ignores
+`offset`, avoiding a deep `OFFSET` scan on large histories. Each response echoes
+`limit`, `offset`, `cursor`, and `next_cursor` (the last row's id, or `null` on the
+final page) so the next call can pass `next_cursor` as `?cursor=`.

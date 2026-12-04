@@ -352,14 +352,14 @@ python benches/run_readme_benchmark.py --xlarge
 | `xazz new` | 샘플 CSV + 실행 가능한 예제가 포함된 프로젝트 생성 | Stable |
 | `xazz emit rust` | `.xzz` → Rust 소스 변환 (Polars LazyFrame + Burn) | Stable |
 | `xazz policy` | Policy-as-Code 가드레일 — 실행 전 개인정보·시크릿 유출 차단 | Stable |
-| `model {}` + `train()` | Burn 딥러닝 모델 선언·학습 (Adam + MSE, 검증 분할, 조기 종료, `metric:` 선택 및 `sort:`/`top:` 리포트 정렬 하이퍼파라미터 스윕, 체크포인트) | Stable |
+| `model {}` + `train()` | Burn 딥러닝 모델 선언·학습 (Adam + MSE, 검증 분할, 조기 종료, `metric:` 선택 및 `sort:`/`tiebreak:`/`top:` 리포트 정렬 하이퍼파라미터 스윕, 체크포인트) | Stable |
 | `withDp(epsilon:)` | 차등 프라이버시 노이즈 (laplace / gaussian) + 예산 추적 | Stable |
 | 내장 `chart {}` | 결과를 bar / line / pie / scatter로 렌더링 (HTML) | Stable |
 | `load()` + `save()` | 컬럼 소스(`.parquet`/`.arrow`) 확장자 자동 감지; `sep:`/`header:` CSV 옵션; CSV/Parquet/Arrow 아티팩트 저장 | Stable |
 | DuckDB 커넥터 | `load("duckdb://...?sql=...")` — 인메모리·파일 DuckDB를 파이프라인 소스로 사용, 번들(시스템 설치 불필요), 한계는 [`docs/CONNECTORS.md`](docs/CONNECTORS.md) (Track A3) | Stable |
 | PostgreSQL 커넥터 | `load("postgres://...?sql=...")` — PostgreSQL 쿼리를 파이프라인 소스로 사용, 암호화되지 않는 `NoTls` TCP, [`docs/CONNECTORS.md`](docs/CONNECTORS.md) 참고 (Track A3) | Stable |
 | `Option<T>` 타입 시스템 | 널 안전 컬럼 선언 — non-nullable 컬럼에 `fillNull`은 컴파일 오류 | Stable |
-| 33 파이프라인 연산자 | `filter`, `groupBy`, `agg([...])`, `join`, `withColumn`, `cast`, `sample`, `median`, `std`, `skew`, `kurtosis`, `quantile`, `corr`, `histogram`, `outlierIqr`, `scale`, … | Stable |
+| 34 파이프라인 연산자 | `filter`, `groupBy`, `agg([...])`, `join`, `withColumn`, `cast`, `sample`, `median`, `std`, `skew`, `kurtosis`, `quantile`, `corr`, `histogram`, `outlierIqr`, `scale`, … | Stable |
 | Visual IDE | 노드 기반 파이프라인 편집기 + 모니터, `xazz-server`가 서빙 | Stable |
 | 런 히스토리 | SQLite 영속 런 레코드 — `GET /runs`, `GET /runs/:id` (Track C1) | Stable |
 | 인증 & 멀티테넌시 | `XAZZ_SERVER_TOKEN` / `XAZZ_TENANT_TOKENS` + `X-Xazz-Tenant`; 위임 정책 변경용 `XAZZ_ADMIN_TOKEN` + `X-Xazz-Actor` (`XAZZ_ADMIN_ACTORS=token:actor`로 actor 고정 시 `X-Xazz-Actor`를 무시하므로 CLI `--actor`는 무효) — 테넌트별 런 히스토리·감사 (Track C2) | Stable |
@@ -390,7 +390,7 @@ Xazz는 pre-1.0입니다. 설치한 뒤에 알게 되는 것보다, **검증되�
   - `burn-cuda`(네이티브 CubeCL) parity는 Windows 11 / RTX 4070(`windows-gnu`, 2026-10-06)에서 통과했습니다. `XAZZ_DEVICE=cuda:*` 종단 CLI 실행은 아직 미검증입니다.
   - ONNX Runtime export/inference는 `windows-msvc`에서 CPU + CUDA 실행 프로바이더 acceptance를 통과했습니다. macOS `coreml`은 대기 중입니다. `ort-sys`는 `*-windows-msvc`용 사전 빌드 바이너리만 제공합니다(Windows GNU 툴체인 실패). [docs/GPU_BACKENDS.md](docs/GPU_BACKENDS.md) 및 [docs/windows-onnx-acceptance-2026-10-06.md](docs/windows-onnx-acceptance-2026-10-06.md) 참고.
 - **네이티브 Python 확장은 아직 없습니다.** `import xazz`는 CLI 위의 순수 Python 어댑터이며 PyO3 모듈이 아닙니다 — CLI와 동일한 진단을 돌려주지만 서브프로세스 경계 비용을 지불합니다. PyO3 경로와 NumPy/Pandas → Arrow 핸드오프는 보류 상태입니다. [docs/ROADMAP.md](docs/ROADMAP.md) Track C4 참고.
-- **`xazz emit rust`는 참조용 emitter이며 두 번째 런타임이 아닙니다.** 신규 기능은 `xazz-exec`에 먼저 들어가고, 생성된 Rust는 일부 학습 옵션(예: 단일 실행 `validation_split`/조기 종료, 스윕의 per-epoch 열)에서 뒤처질 수 있습니다. 정본은 `xazz run`이며, emit 결과는 읽기 좋은 참조 코드로 취급하세요.
+- **`xazz emit rust`는 참조용 emitter이며 두 번째 런타임이 아닙니다.** 신규 기능은 `xazz-exec`에 먼저 들어가고, 생성된 Rust는 일부 옵션(예: 비순차 `split:`/`time_column:` 검증, 런타임 전용 주석으로만 방출되는 `histogram`/`outlierIqr`)에서 뒤처질 수 있습니다. 정본은 `xazz run`이며, emit 결과는 읽기 좋은 참조 코드로 취급하세요.
 - **GHCR 이미지는 공개되어 있지만 `linux/amd64`에서만 스모크했습니다.** `docker pull ghcr.io/x1zzdev/xazz:0.4.1`은 인증 없이 동작하며, 2026-10-30 기록은 Windows 11 한 대의 Docker Desktop에서 health·IDE·정책 검사·Full Run·실행 이력·DP/감사 엔드포인트·볼륨 영속성을 확인한 것입니다. `linux/arm64` 이미지는 빌드·게시만 됐고 arm64 하드웨어에서 실행하지 않았습니다. 이미지는 **서명/노터라이즈되지 않았습니다** — [docs/DOCKER.md](docs/DOCKER.md#release-images-ghcr) 참고.
 - **벤치마크는 단일 호스트 측정입니다.** [성능](#성능) 섹션의 수치는 프로비넌스가 기록돼 있지만 Windows 노트북 한 대에서 나온 값입니다. 아직 두 번째 호스트나 Linux/macOS에서 재현하지 않았으므로 비율은 대표값으로 보고 보장으로 읽지 마세요.
 - **샌드박스가 아닙니다.** `xazz-runner`는 실행 타임아웃을 동반한 프로세스 격리이지 OS 수준 샌드박스가 아닙니다. Policy-as-Code는 실행 전에 알려진 위험 파이프라인 형태를 차단하며, `PATH` 섀도잉 배포 주의사항은 [docs/SECURITY_GUARDRAIL.md](docs/SECURITY_GUARDRAIL.md)를 참고하세요.

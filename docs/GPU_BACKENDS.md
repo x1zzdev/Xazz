@@ -47,7 +47,9 @@ cargo build --release -p xazz-exec --features onnx
 
 # ONNX Runtime with a GPU execution provider
 cargo build --release -p xazz-exec --features onnx-cuda
+cargo build --release -p xazz-exec --features onnx-tensorrt
 cargo build --release -p xazz-exec --features onnx-directml
+cargo build --release -p xazz-exec --features onnx-coreml
 ```
 
 Then build the rest of the demo binaries as usual (see

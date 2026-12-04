@@ -36,6 +36,28 @@ Versioning: [Semantic Versioning](https://semver.org/)
 - 테스트: store 영속·테넌트 스코프 1종, 핸들러 available/empty/404 1종,
   `run_execution_job`의 `[xazz:train]` 저장 경로 1종
 
+### Added — `scale` 연산자 + `as:` 별칭, `fillNull` 전략 확장 (issue #165)
+
+- `scale("col", method: "zscore"|"minmax"|"robust")` — 표준화/최소-최대/로버스트
+  스케일을 전 계층(AST→파서→체커→IR→lower→정책/카탈로그→codegen/emitter)에 반영.
+  `zscore`는 표본 표준편차(ddof=1)를 사용하며, `as: "new_col"`으로 원본을 유지한 채
+  새 컬럼에 기록할 수 있다
+- `fillNull("col", strategy: "mean"|"median"|"mode"|"ffill")` — 평균/중앙값/최빈값/
+  직전값 채움을 `zero`·리터럴 채움과 함께 지원
+
+### Added — `emit rust` 런타임 파리티 (reference emitter)
+
+- 생성 코드가 `xazz run`과 동일한 학습 동작을 내도록 파리티를 맞췄다: `scale`의 실제
+  `(x−center)/spread` 방출, epoch별 결정적 LCG 배치 셔플, 스윕 리포트 `MAE`/`R²` 열,
+  단일(비스윕) 학습의 `validation_split:`+`patience:` 조기 종료·epoch별 `val_loss`
+- DL 의존성/런타임 파일 안내 문자열을 생성 헤더와 콘솔 힌트가 공용 상수로 공유
+
+### Added — DL 표준화 통계를 체크포인트 매니페스트에 영속화 (issue #165)
+
+- `train()`이 per-feature z-score 통계(`fmean`/`fstd`)를 사이드카 매니페스트
+  (`<checkpoint>.meta.json`)에 기록한다. 별도 실행의 추론이 학습 분포를 재사용해
+  누설을 방지하기 위함이다(런타임 predict 로드 경로는 후속)
+
 ## [v0.4.1] — 2026-10-23
 
 ### Fixed — `onnx` 기능 빌드 복구: protobuf·ort 버전 정합 (#238)

@@ -366,9 +366,9 @@ sense. Tracking issue: #155.
       single source of truth (#157)
 
 ### G2. Release & contribution guide — issue #158
-- [ ] `docs/RELEASING.md` — release cadence, checklist, and a release-note
+- [x] `docs/RELEASING.md` — release cadence, checklist, and a release-note
       template tied to the `CHANGELOG.md` sections
-- [ ] Contributor ladder and first-PR / `good first issue` rules in
+- [x] Contributor ladder and first-PR / `good first issue` rules in
       `CONTRIBUTING.md`
 
 ### G3. Web playground / hosted demo — issue #159
@@ -376,7 +376,7 @@ sense. Tracking issue: #155.
       examples; no public remote server, abuse limits out of scope (#159)
 
 ### G4. Reflect the track in governance — issue #160
-- [ ] Track G in this roadmap and the README roadmap table, every item linked
+- [x] Track G in this roadmap and the README roadmap table, every item linked
       to its issue
 
 Depends on: nothing hard; G3 builds on E2 (Docker). Acceptance: the public
@@ -395,7 +395,7 @@ Efficiency rule: **value-per-effort first, then dependency chain.** Do not start
 | 2 | A2 — out-of-core + big benchmark | Proves "scale" with numbers; extends existing bench infra |
 | 3 | ~~A4 — import extension~~ | ✅ Done — issue #55 |
 | 4 | ~~B1 — module system~~ | ✅ Done — issue #69 |
-| 5 | B3 — LSP (#75, diagnostics done) | Reuses checker; biggest DX/visibility win, enables E1 |
+| 5 | ~~B3 — LSP (#75)~~ | ✅ Done — `xazz-lsp` diagnostics + hover/goto-def/rename; enables E1 |
 | 6 | ~~A3 — connectors (#54)~~ | ✅ Done — DuckDB + PostgreSQL sources |
 | 7 | ~~C1 — server persistence~~ | ✅ Done — SQLite run history + /runs API |
 | 8 | ~~B2 — stdlib (#56)~~ | ✅ Done — `xazz-stdlib/` embedded modules (`std/common`, `std/math`, `std/models`) |

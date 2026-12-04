@@ -67,8 +67,12 @@ Xazz/
 │       └── main.rs         ← xazz-runner <file.xzz> [--verbose] [--output] + 타임아웃 하드닝
 │
 ├── xazz-server/            ← REST API 서버 (독립 — CLI와 무관, workspace 버전 공유)
+├── xazz-lsp/               ← Language Server — xazz check 진단 + hover/goto-def/rename (Track B3)
 └── ...
 ```
+
+> CLI 의존성(경량, Polars/Tokio 없음): `clap`, `indicatif`, `colored`, `serde`,
+> `serde_json`, `csv`, `anyhow`, `encoding_rs` (+ 플랫폼별 리소스 텔레메트리).
 
 ---
 
