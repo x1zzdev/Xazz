@@ -1029,19 +1029,19 @@ impl Analyzer {
         as_col: &Option<String>,
         st: &mut PipelineCheckState,
     ) -> bool {
-        if !self.trained_vars.contains(model_var) {
+        if !self.trained_vars.contains(model_var) && !self.models.contains_key(model_var) {
             self.error(
                 ErrorKind::UndeclaredVariable(model_var.to_string()),
                 Some(model_var),
                 if is_korean() {
                     format!(
-                        "predict({}) : 변수 '{}' 은(는) 학습된 모델이 아닙니다. 먼저 `v {} = ... |> train(...)` 으로 학습하세요.",
-                        model_var, model_var, model_var
+                        "predict({}) : 변수 '{}' 은(는) 학습된 모델도 선언된 모델도 아닙니다. `v {} = ... |> train(...)` 으로 학습하거나 `model {} {{ ... }}` 로 선언하세요.",
+                        model_var, model_var, model_var, model_var
                     )
                 } else {
                     format!(
-                        "predict({}) : variable '{}' is not a trained model. Train it first with `v {} = ... |> train(...)`.",
-                        model_var, model_var, model_var
+                        "predict({}) : '{}' is neither a trained variable nor a declared model. Train it with `v {} = ... |> train(...)` or declare `model {} {{ ... }}`.",
+                        model_var, model_var, model_var, model_var
                     )
                 },
             );
@@ -2124,6 +2124,26 @@ mod tests {
             err_kinds(&r)
                 .iter()
                 .any(|k| k.contains("UndeclaredVariable"))
+        );
+    }
+
+    /// #165: `predict(<Model>)` may reference a declared model name without a
+    /// `train` in the same program — the runtime loads its checkpoint.
+    #[test]
+    fn predict_on_declared_model_without_train_is_ok() {
+        let (check, ir) = analyze(
+            "type X = { val: float };
+             model M { Dense(1) }
+             v data = load(\"x.csv\") :: X;
+             v out = data |> predict(M, as: \"pred\");",
+        );
+        assert!(check.is_ok(), "오류: {:?}", check.errors);
+        assert!(
+            ir.pipelines.iter().any(|p| p.steps.iter().any(|s| matches!(
+                s,
+                ir::Step::ML(ir::MLOp::Predict { model, .. }) if model == "M"
+            ))),
+            "predict(M) 가 IR 로 내려가지 않음: {ir:?}"
         );
     }
 

@@ -9,6 +9,18 @@ Versioning: [Semantic Versioning](https://semver.org/)
 
 ## [Unreleased]
 
+### Added — 별도 실행 `predict(<Model>)` 가 체크포인트를 로드 (issue #165)
+
+- `train` 없이 `predict(<Model>)` 만 있는 프로그램에서 런타임이 이전 실행이 남긴
+  `checkpoints/<Model>.json` + `.meta.json` 을 로드해 추론한다. 같은 실행의 인메모리
+  모델을 우선하고, 없으면 선언된 모델명으로 폴백한다. 매니페스트의 모델명·레이어
+  그래프·형상(`input_dim`/특성 수)·표준화 통계(`fmean`/`fstd`)를 교차 검증하며,
+  통계는 재계산하지 않고 그대로 재사용한다(누설 방지). 모델명 경로 탐색(`..`/구분자/
+  드라이브 접두)은 거부하고 `checkpoints/` 밖을 읽지 않는다. 체커는 `predict` 인자가
+  학습된 변수이거나 선언된 모델명이면 허용한다
+- 테스트: 로드 경로 통계 재사용·구조 불일치·체크포인트 부재·경로 탐색 거부(단위),
+  체커 모델명 predict 허용, 두 번의 실행(학습→별도 predict) 통합
+
 ### Added — Visual IDE E2E 를 Windows/macOS CI 러너에서도 실행 (issue #167)
 
 - `.github/workflows/ci.yml`에 `frontend-e2e` 잡을 추가해 `windows-latest`·`macos-latest`
@@ -56,7 +68,7 @@ Versioning: [Semantic Versioning](https://semver.org/)
 
 - `train()`이 per-feature z-score 통계(`fmean`/`fstd`)를 사이드카 매니페스트
   (`<checkpoint>.meta.json`)에 기록한다. 별도 실행의 추론이 학습 분포를 재사용해
-  누설을 방지하기 위함이다(런타임 predict 로드 경로는 후속)
+  누설을 방지하기 위함이다(런타임 predict 로드 경로는 위 항목에서 구현)
 
 ## [v0.4.1] — 2026-10-23
 

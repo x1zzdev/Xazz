@@ -1983,10 +1983,30 @@ where
     // legacy checkpoints without one still load through the Burn record.
     load_checkpoint_manifest(trained.report.checkpoint_path.as_str())?;
 
-    let template = build_mlp::<B>(&trained.layers, trained.feature_names.len(), device)?;
+    load_inference_module::<B>(
+        &trained.layers,
+        trained.feature_names.len(),
+        trained.report.checkpoint_path.as_str(),
+        device,
+    )
+}
+
+/// Disk-load core shared by [`load_inference_model`] and the separate-run
+/// checkpoint path ([`load_checkpoint_model`], issue #165).
+///
+/// Rebuilds the declared graph on `B` and loads the backend-neutral record into
+/// it, returning the module in inference mode. The caller is responsible for
+/// validating the sidecar manifest first.
+fn load_inference_module<B: Backend>(
+    layers: &[LayerKind],
+    feature_count: usize,
+    checkpoint_path: &str,
+    device: &Device<B>,
+) -> Result<Mlp<B>, String> {
+    let template = build_mlp::<B>(layers, feature_count, device)?;
     let recorder = PrettyJsonFileRecorder::<FullPrecisionSettings>::new();
     let mut infer_model = template
-        .load_file(trained.report.checkpoint_path.as_str(), &recorder, device)
+        .load_file(checkpoint_path, &recorder, device)
         .map_err(|e| {
             format!(
                 "{}: {e}",
@@ -1995,6 +2015,172 @@ where
         })?;
     infer_model.training = false;
     Ok(infer_model)
+}
+
+/// Resolves the checkpoint path for a model name under the local `checkpoints/`
+/// directory, rejecting names that could escape it (issue #165).
+///
+/// A model name is an identifier, so any path separator, drive prefix, or `..`
+/// component is rejected rather than sanitized — the checkpoint lookup must never
+/// read outside `checkpoints/`.
+fn checkpoint_path_for_model(model_name: &str) -> Result<String, String> {
+    let unsafe_name = model_name.is_empty()
+        || model_name.contains('/')
+        || model_name.contains('\\')
+        || model_name.contains(':')
+        || model_name.contains("..")
+        || std::path::Path::new(model_name).is_absolute();
+    if unsafe_name {
+        return Err(format!(
+            "{}: '{model_name}'",
+            tr(
+                "invalid model name for checkpoint lookup",
+                "체크포인트 조회를 위한 잘못된 모델 이름"
+            )
+        ));
+    }
+    Ok(format!("checkpoints/{model_name}.json"))
+}
+
+/// Reconstructs a [`TrainedModel`] for a separate run's `predict` from the
+/// checkpoint and its sidecar manifest (issue #165).
+///
+/// A program that only predicts (no `train` in the same run) has no in-memory
+/// model, so the runtime falls back to `checkpoints/<model_name>.json`. The
+/// declared graph (`layers`) rebuilds the module, and the manifest is validated
+/// for structural compatibility (model name, layer graph, feature shape) before
+/// the persisted standardization statistics are reused as-is — never refit on the
+/// prediction data, which would leak distribution information.
+pub fn load_checkpoint_model(
+    model_name: &str,
+    layers: &[LayerKind],
+) -> Result<TrainedModel, String> {
+    let checkpoint_path = checkpoint_path_for_model(model_name)?;
+
+    let manifest = load_checkpoint_manifest(&checkpoint_path)?.ok_or_else(|| {
+        format!(
+            "{} '{}' — {}",
+            tr(
+                "checkpoint manifest not found for model",
+                "모델의 체크포인트 매니페스트를 찾을 수 없습니다"
+            ),
+            model_name,
+            tr(
+                "train the model first so a checkpoint is written, or run predict in the same program as train.",
+                "먼저 모델을 학습해 체크포인트를 생성하거나, train 과 같은 프로그램에서 predict 를 실행하세요."
+            )
+        )
+    })?;
+
+    if manifest.model_name != model_name {
+        return Err(format!(
+            "{}: checkpoint '{}' declares model '{}', expected '{}'.",
+            tr("checkpoint/model mismatch", "체크포인트/모델 불일치"),
+            checkpoint_path,
+            manifest.model_name,
+            model_name
+        ));
+    }
+    let declared_layers: Vec<String> = layers.iter().map(|l| format!("{l:?}")).collect();
+    if manifest.layers != declared_layers {
+        return Err(format!(
+            "{} '{}': checkpoint layers {:?} do not match declared {:?}.",
+            tr(
+                "checkpoint/model structure mismatch",
+                "체크포인트/모델 구조 불일치"
+            ),
+            model_name,
+            manifest.layers,
+            declared_layers
+        ));
+    }
+    if manifest.feature_names.is_empty() {
+        return Err(format!(
+            "{} '{}'.",
+            tr(
+                "checkpoint manifest has no feature information",
+                "체크포인트 매니페스트에 특성 정보가 없습니다"
+            ),
+            model_name
+        ));
+    }
+    if manifest.input_dim != manifest.feature_names.len() {
+        return Err(format!(
+            "{} '{}': input_dim {} does not match {} feature name(s).",
+            tr(
+                "checkpoint manifest shape is inconsistent",
+                "체크포인트 매니페스트 형상이 일치하지 않습니다"
+            ),
+            model_name,
+            manifest.input_dim,
+            manifest.feature_names.len()
+        ));
+    }
+    // Reuse the persisted standardization statistics verbatim; a legacy manifest
+    // without them cannot replay the training preprocessing, so fail closed
+    // rather than refit on the prediction data.
+    let stats = load_checkpoint_stats(&checkpoint_path)?.ok_or_else(|| {
+        format!(
+            "{} '{}' — {}",
+            tr(
+                "checkpoint manifest has no standardization statistics",
+                "체크포인트 매니페스트에 표준화 통계가 없습니다"
+            ),
+            model_name,
+            tr(
+                "retrain with this build so fmean/fstd are persisted.",
+                "이 빌드로 재학습해 fmean/fstd 를 저장하세요."
+            )
+        )
+    })?;
+
+    let device: Device<Plain> = Default::default();
+    let model = load_inference_module::<Plain>(
+        layers,
+        manifest.feature_names.len(),
+        &checkpoint_path,
+        &device,
+    )?;
+
+    let report = TrainReport {
+        model_name: manifest.model_name.clone(),
+        target: manifest.target.clone(),
+        feature_names: manifest.feature_names.clone(),
+        input_dim: manifest.input_dim,
+        output_dim: manifest.output_dim,
+        num_params: 0,
+        epochs: manifest.epochs,
+        batch_size: manifest.batch_size,
+        learning_rate: manifest.learning_rate,
+        final_train_loss: manifest.final_train_loss,
+        final_val_loss: manifest.final_val_loss,
+        predictions: Vec::new(),
+        targets: Vec::new(),
+        checkpoint_path: checkpoint_path.clone(),
+        validation: SplitReport::default(),
+        checkpoint_format_version: manifest.format_version,
+        stopped_early: manifest.stopped_early,
+        best_epoch: manifest.best_epoch,
+        final_train_mae: 0.0,
+        final_val_mae: None,
+        final_train_r2: 0.0,
+        final_val_r2: None,
+        embedding_out_of_range: 0,
+        embedding_non_integer: 0,
+        classification: None,
+        validation_classification: None,
+        class_labels: manifest.class_labels.clone(),
+    };
+
+    Ok(TrainedModel {
+        model,
+        report,
+        layers: layers.to_vec(),
+        feature_names: manifest.feature_names,
+        fmean: stats.fmean,
+        fstd: stats.fstd,
+        target: manifest.target,
+    })
 }
 
 /// Runs inference with an already-loaded module — no checkpoint disk access.
@@ -3270,7 +3456,97 @@ mod tests {
         let _ = std::fs::remove_file(manifest_path(&trained.report.checkpoint_path));
     }
 
-    // ── Artifact cache key (D1/D2 predict caching) ──────────────────────────
+    // ── Separate-run predict checkpoint load (#165) ─────────────────────────
+
+    #[test]
+    fn load_checkpoint_model_reuses_persisted_stats() {
+        use polars::prelude::*;
+        let frame = df!("x" => [0.0, 2.0, 4.0, 6.0], "y" => [1.0, 3.0, 5.0, 7.0]).unwrap();
+        let config = TrainConfig {
+            target: "y".into(),
+            epochs: 1,
+            ..Default::default()
+        };
+        let model_name = "load_path_165";
+        let layers = [LayerKind::Dense(1)];
+        let trained = train(&frame, model_name, &layers, &config).unwrap();
+        let expected = predict(&trained, &frame, Some("pred")).unwrap();
+
+        let loaded = load_checkpoint_model(model_name, &layers).expect("load checkpoint");
+        assert_eq!(
+            loaded.fmean, trained.fmean,
+            "persisted fmean must be reused"
+        );
+        assert_eq!(loaded.fstd, trained.fstd, "persisted fstd must be reused");
+        assert_eq!(loaded.feature_names, trained.feature_names);
+        assert_eq!(loaded.target, "y");
+
+        let got = predict(&loaded, &frame, Some("pred")).unwrap();
+        let a: Vec<f64> = got
+            .column("pred")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .into_no_null_iter()
+            .collect();
+        let b: Vec<f64> = expected
+            .column("pred")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .into_no_null_iter()
+            .collect();
+        assert_eq!(
+            a, b,
+            "separate-run predictions must match in-run predictions"
+        );
+
+        let _ = std::fs::remove_file(&trained.report.checkpoint_path);
+        let _ = std::fs::remove_file(manifest_path(&trained.report.checkpoint_path));
+    }
+
+    #[test]
+    fn load_checkpoint_model_rejects_structure_mismatch() {
+        use polars::prelude::*;
+        let frame = df!("x" => [0.0, 1.0, 2.0, 3.0], "y" => [0.0, 1.0, 2.0, 3.0]).unwrap();
+        let config = TrainConfig {
+            target: "y".into(),
+            epochs: 1,
+            ..Default::default()
+        };
+        let model_name = "load_path_mismatch_165";
+        let trained = train(&frame, model_name, &[LayerKind::Dense(1)], &config).unwrap();
+
+        let err = load_checkpoint_model(model_name, &[LayerKind::Dense(2), LayerKind::Dense(1)])
+            .expect_err("a different declared graph must be rejected");
+        assert!(err.contains("structure") || err.contains("구조"), "{err}");
+
+        let _ = std::fs::remove_file(&trained.report.checkpoint_path);
+        let _ = std::fs::remove_file(manifest_path(&trained.report.checkpoint_path));
+    }
+
+    #[test]
+    fn load_checkpoint_model_rejects_missing_checkpoint() {
+        let err = load_checkpoint_model("no_such_model_165", &[LayerKind::Dense(1)])
+            .expect_err("a missing checkpoint must fail closed");
+        assert!(
+            err.contains("manifest") || err.contains("매니페스트"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn checkpoint_path_for_model_rejects_traversal() {
+        assert_eq!(
+            checkpoint_path_for_model("Model").unwrap(),
+            "checkpoints/Model.json"
+        );
+        assert!(checkpoint_path_for_model("../etc/passwd").is_err());
+        assert!(checkpoint_path_for_model("a/b").is_err());
+        assert!(checkpoint_path_for_model("a\\b").is_err());
+        assert!(checkpoint_path_for_model("C:foo").is_err());
+        assert!(checkpoint_path_for_model("").is_err());
+    }
 
     #[test]
     fn artifact_key_missing_file_is_zeroed() {

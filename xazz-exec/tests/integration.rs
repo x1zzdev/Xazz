@@ -414,6 +414,46 @@ fn train_hyperparameter_sweep_end_to_end() {
     assert_eq!(df.height(), 8, "8행 기대");
 }
 
+/// #165: a separate run with only `predict(<Model>)` (no `train`) loads the
+/// checkpoint written by the earlier run and reuses its persisted statistics.
+#[test]
+fn separate_run_predict_loads_checkpoint() {
+    let dir = temp_dir();
+    write_csv(
+        &dir,
+        "x1,x2,y\n0,1,0\n1,1,1\n2,0,2\n3,0,3\n4,1,4\n5,1,5\n6,0,6\n7,0,7\n",
+    );
+    let model = "model M { Dense(4) -> ReLU() -> Dense(1) }\n";
+
+    // Run 1 — train and persist the checkpoint.
+    write_xzz(
+        &dir.join("data.csv"),
+        &format!(
+            "type D = {{ x1: float, x2: float, y: float }};\n\
+             {model}\
+             v data = load(\"data.csv\") :: D;\n\
+             v m = data |> train(M, target: \"y\", epochs: 2);"
+        ),
+    );
+    run_in_dir(&dir).expect("training run must succeed");
+
+    // Run 2 — predict by model name only; no trained variable in this program.
+    write_xzz(
+        &dir.join("data.csv"),
+        &format!(
+            "type D = {{ x1: float, x2: float, y: float }};\n\
+             {model}\
+             v data = load(\"data.csv\") :: D;\n\
+             v out = data |> predict(M, as: \"pred\") |> save(\"out.parquet\");"
+        ),
+    );
+    run_in_dir(&dir).expect("separate-run predict must load the checkpoint");
+
+    let df = read_parquet(&dir.join("out.parquet"));
+    assert!(df.column("pred").is_ok(), "예측 컬럼 없음");
+    assert_eq!(df.height(), 8, "8행 기대");
+}
+
 // ── issue #164: statistical operators ────────────────────────────────────────
 
 /// `skew`, `kurtosis`, `quantile` and `corr` run end to end and produce the

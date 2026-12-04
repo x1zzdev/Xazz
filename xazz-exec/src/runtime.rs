@@ -1700,17 +1700,31 @@ fn execute_node(
                 return Ok(None);
             }
             IrStep::ML(MLOp::Predict { model, as_col }) => {
-                let trained = model_table.get(model.as_str()).ok_or_else(|| {
-                    if is_korean() {
-                        format!(
-                            "학습된 모델 변수 '{model}' 이 없습니다. 먼저 `v {model} = ... |> train(...)` 로 학습하세요."
-                        )
-                    } else {
-                        format!(
-                            "trained model variable '{model}' was not found. Train it first with `v {model} = ... |> train(...)`."
-                        )
-                    }
-                })?;
+                // Prefer the model trained earlier in this run; otherwise fall
+                // back to the checkpoint written by a previous run, treating the
+                // argument as a declared model name (issue #165).
+                let loaded: Option<crate::dl::TrainedModel> = if model_table
+                    .contains_key(model.as_str())
+                {
+                    None
+                } else if let Some(layers) = model_registry.get(model.as_str()) {
+                    Some(crate::dl::load_checkpoint_model(model, layers)?)
+                } else {
+                    return Err(if is_korean() {
+                            format!(
+                                "모델 '{model}' 을(를) 찾을 수 없습니다. `v {model} = ... |> train(...)` 로 학습하거나, `model {model} {{ ... }}` 를 선언하고 이전 실행의 `checkpoints/{model}.json` 을 준비하세요."
+                            )
+                        } else {
+                            format!(
+                                "model '{model}' was not found. Train it with `v {model} = ... |> train(...)`, or declare `model {model} {{ ... }}` and provide `checkpoints/{model}.json` from a previous run."
+                            )
+                        }
+                        .into());
+                };
+                let trained: &crate::dl::TrainedModel = match model_table.get(model.as_str()) {
+                    Some(t) => t,
+                    None => loaded.as_ref().expect("loaded when not in model_table"),
+                };
                 let snapshot = lf.clone().collect()?;
                 let (out, embedding) = crate::backend::active()
                     .predict_with_diagnostics(trained, &snapshot, as_col.as_deref())
