@@ -824,6 +824,8 @@ mod win_job {
         }
     }
 
+    ///수빈이바보
+
     impl JobScope {
         /// Creates the job and assigns the current process to it, so every
         /// process spawned afterwards inherits it. Returns `None` when the OS
@@ -1115,6 +1117,8 @@ mod run_marker_tests {
         assert_eq!(prediction["report"]["embedding_non_integer"], 1);
         assert!(m.training.is_none());
     }
+
+
 
     #[test]
     fn malformed_markers_are_ignored_without_panicking() {
