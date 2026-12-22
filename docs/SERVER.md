@@ -85,7 +85,7 @@ gate endpoints' rules and payloads are detailed in
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/execute` | Execute a `.xzz` program — **422** + report on violation |
+| `POST` | `/execute` | Execute a `.xzz` program — **422** + report on violation; **429** + `Retry-After` when at capacity or another instance holds the tenant's DP reservation (transient contention is retried briefly before failing closed) |
 | `POST` | `/schema` | Multipart CSV upload (`file` field); infers and returns a schema (**413** above the size cap) |
 | `GET` | `/health` | Liveness probe: `{ status, version, timestamp }` |
 | `POST` | `/catalog` | Compile the code and return the pipeline catalog + column lineage (**422** on compile error) |

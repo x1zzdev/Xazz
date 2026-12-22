@@ -38,9 +38,12 @@ use std::sync::Arc;
 use axum::{
     Router,
     extract::{DefaultBodyLimit, Extension, Multipart, Path, Query, State},
-    http::{HeaderValue, StatusCode, header::AUTHORIZATION},
+    http::{
+        HeaderValue, StatusCode,
+        header::{AUTHORIZATION, RETRY_AFTER},
+    },
     middleware::{self, Next},
-    response::{IntoResponse, Json},
+    response::{IntoResponse, Json, Response},
     routing::{get, post, put},
 };
 use serde::{Deserialize, Serialize};
@@ -58,6 +61,19 @@ mod store;
 /// Over-limit requests are rejected immediately with 429 (no queue → prevents
 /// follow-up request backlog buildup).
 const MAX_CONCURRENT_EXECUTIONS: usize = 4;
+
+/// `Retry-After` (seconds) advertised on a `/execute` 429 so a client backs off
+/// instead of hammering the capacity / cross-instance reservation gate.
+const EXECUTE_RETRY_AFTER_SECS: u64 = 1;
+
+/// Cross-instance DP reservation contention (issue C2): another instance may hold
+/// this tenant's reservation only until its run finishes, so `/execute` waits
+/// briefly and retries before failing closed. Bounded so a stuck peer cannot pin
+/// the request (the tenant lock + concurrency permit are held during the wait).
+const DP_RESERVATION_RETRY_ATTEMPTS: u32 = 3;
+
+/// Delay between DP reservation retries.
+const DP_RESERVATION_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// /schema upload maximum allowed size (bytes).
 const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
@@ -306,6 +322,33 @@ fn resolve_dp_reservation_ttl(raw: Option<&str>) -> u64 {
 fn dp_reservation_ttl_secs() -> u64 {
     let raw = std::env::var(DP_RESERVATION_TTL_ENV).ok();
     resolve_dp_reservation_ttl(raw.as_deref())
+}
+
+/// Reserves the tenant's cross-instance DP envelope, waiting out short-lived
+/// contention (issue C2).
+///
+/// Another instance holding this tenant's reservation usually clears it when its
+/// run finishes, so a transient `None` is retried up to
+/// [`DP_RESERVATION_RETRY_ATTEMPTS`] times with [`DP_RESERVATION_RETRY_DELAY`]
+/// between attempts. Returns `Ok(None)` when the reservation is still held after
+/// the retry budget, and propagates any storage error immediately.
+async fn reserve_dp_budget_with_retry<F>(
+    mut reserve: F,
+) -> Result<Option<store::DpReservation>, String>
+where
+    F: FnMut() -> Result<Option<store::DpReservation>, String>,
+{
+    let mut attempts = 0u32;
+    loop {
+        match reserve()? {
+            Some(r) => return Ok(Some(r)),
+            None if attempts >= DP_RESERVATION_RETRY_ATTEMPTS => return Ok(None),
+            None => {
+                attempts += 1;
+                tokio::time::sleep(DP_RESERVATION_RETRY_DELAY).await;
+            }
+        }
+    }
 }
 
 /// A tenant's effective DP budget window and where it came from — issue C2.
@@ -900,14 +943,14 @@ fn serve_index() -> tower_http::services::ServeFile {
 // ── POST /execute ─────────────────────────────────────────────────────────────
 
 // `ExecuteResponse` is a large, flat wire struct; axum's `IntoResponse` needs the
-// concrete `(StatusCode, Json<ExecuteResponse>)` error type, so boxing it would
-// break the handler signature. Allow the size lint at this boundary.
+// concrete error type, so boxing it would break the handler signature. Allow the
+// size lint at this boundary.
 #[allow(clippy::result_large_err)]
 async fn handle_execute(
     Extension(tenant): Extension<String>,
     State(state): State<AppState>,
     Json(payload): Json<ExecuteRequest>,
-) -> Result<Json<ExecuteResponse>, (StatusCode, Json<ExecuteResponse>)> {
+) -> Result<Json<ExecuteResponse>, Response> {
     // 0a. Per-tenant serialization (issue C2): a tenant's precheck → run → accrue
     //     must be atomic. Otherwise two concurrent runs both read the same
     //     remaining DP budget and can jointly exceed the envelope. Each tenant has
@@ -920,22 +963,10 @@ async fn handle_execute(
     let permit = match Arc::clone(&state.exec_permits).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
-            return Err((
+            return Err(execute_err_msg(
                 StatusCode::TOO_MANY_REQUESTS,
-                Json(ExecuteResponse {
-                    success: false,
-                    rows: json!([]),
-                    schema: json!([]),
-                    logs: vec![],
-                    stdout: String::new(),
-                    training: None,
-                    prediction: None,
-                    dp: None,
-                    diagnostics: None,
-                    policy: None,
-                    error: Some("server is at capacity; try again shortly".to_string()),
-                    run_id: None,
-                }),
+                "server is at capacity; try again shortly".to_string(),
+                Some(EXECUTE_RETRY_AFTER_SECS),
             ));
         }
     };
@@ -957,9 +988,9 @@ async fn handle_execute(
                     .iter()
                     .map(|v| format!("{} {}: {}", v.rule_id, v.rule_name, v.message))
                     .collect::<Vec<_>>();
-                return Err((
+                return Err(execute_err(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(ExecuteResponse {
+                    ExecuteResponse {
                         success: false,
                         rows: json!([]),
                         schema: json!([]),
@@ -972,7 +1003,8 @@ async fn handle_execute(
                         policy: serde_json::to_value(&report).ok(),
                         error: Some(report.summary()),
                         run_id: None,
-                    }),
+                    },
+                    None,
                 ));
             }
             guardrail::Decision::Allow { report, .. } => report,
@@ -998,9 +1030,9 @@ async fn handle_execute(
             if let Err(e) = audit_log::append_with_outcome(&payload.code, Some("blocked")) {
                 eprintln!("[xazz] ⚠️ failed to record block in audit log: {}", e);
             }
-            return Err((
+            return Err(execute_err(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                Json(ExecuteResponse {
+                ExecuteResponse {
                     success: false,
                     rows: json!([]),
                     schema: json!([]),
@@ -1013,7 +1045,8 @@ async fn handle_execute(
                     policy: serde_json::to_value(&policy_report).ok(),
                     error: Some(message),
                     run_id: None,
-                }),
+                },
+                None,
             ));
         }
     }
@@ -1027,36 +1060,26 @@ async fn handle_execute(
     let (total_eps, total_delta) = tenant_dp_envelope();
     let window = effective_dp_window(&state.store, tenant_str(tenant.as_str()))
         .map_err(|e| internal_err(format!("DP window 조회 실패: {e}")))?;
-    let reservation = state
-        .store
-        .reserve_dp_budget(
+    // Contention with another instance that still holds this tenant's reservation is
+    // usually transient (it clears when that run finishes), so wait briefly and
+    // retry before failing closed.
+    let reservation = reserve_dp_budget_with_retry(|| {
+        state.store.reserve_dp_budget(
             tenant_str(tenant.as_str()),
             total_eps,
             total_delta,
             window.secs,
             dp_reservation_ttl_secs(),
         )
-        .map_err(|e| internal_err(format!("DP 예약 실패: {e}")))?;
+    })
+    .await
+    .map_err(internal_err)?;
     let Some(reservation) = reservation else {
         // Another instance holds this tenant's reservation → fail-closed, no queue.
-        return Err((
+        return Err(execute_err_msg(
             StatusCode::TOO_MANY_REQUESTS,
-            Json(ExecuteResponse {
-                success: false,
-                rows: json!([]),
-                schema: json!([]),
-                logs: vec![],
-                stdout: String::new(),
-                training: None,
-                prediction: None,
-                dp: None,
-                diagnostics: None,
-                policy: None,
-                error: Some(
-                    "tenant already has an execution in flight; try again shortly".to_string(),
-                ),
-                run_id: None,
-            }),
+            "tenant already has an execution in flight; try again shortly".to_string(),
+            Some(EXECUTE_RETRY_AFTER_SECS),
         ));
     };
     let mut dp_reservation = DpReservationGuard::new(
@@ -2824,10 +2847,27 @@ fn find_xazz_exe() -> Result<PathBuf, String> {
     )
 }
 
-fn internal_err(msg: String) -> (StatusCode, Json<ExecuteResponse>) {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(ExecuteResponse {
+/// Builds an `/execute` error response, optionally advertising `Retry-After`
+/// (seconds) so clients back off from a capacity / reservation 429.
+fn execute_err(
+    status: StatusCode,
+    body: ExecuteResponse,
+    retry_after_secs: Option<u64>,
+) -> Response {
+    let mut resp = (status, Json(body)).into_response();
+    if let Some(secs) = retry_after_secs
+        && let Ok(value) = HeaderValue::from_str(&secs.to_string())
+    {
+        resp.headers_mut().insert(RETRY_AFTER, value);
+    }
+    resp
+}
+
+/// An `/execute` error carrying only a message (no policy report / logs).
+fn execute_err_msg(status: StatusCode, msg: String, retry_after_secs: Option<u64>) -> Response {
+    execute_err(
+        status,
+        ExecuteResponse {
             success: false,
             rows: json!([]),
             schema: json!([]),
@@ -2840,8 +2880,13 @@ fn internal_err(msg: String) -> (StatusCode, Json<ExecuteResponse>) {
             policy: None,
             error: Some(msg),
             run_id: None,
-        }),
+        },
+        retry_after_secs,
     )
+}
+
+fn internal_err(msg: String) -> Response {
+    execute_err_msg(StatusCode::INTERNAL_SERVER_ERROR, msg, None)
 }
 
 // ── Integration tests — execution gate (issue #2) ─────────────────────────────
@@ -2887,6 +2932,16 @@ mod tests {
     const UNSAFE_CODE: &str =
         "type Patient = { patient_id: string, name: string, age_band: string };
 v out = load(\"data/p.csv\") :: Patient |> select([name, patient_id, age_band]);";
+
+    /// Reads an `/execute` error [`Response`] into `(StatusCode, JSON body)`.
+    async fn read_exec_err(resp: Response) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let value = serde_json::from_slice(&bytes).expect("json body");
+        (status, value)
+    }
 
     /// The `[xazz:resources]` marker is parsed and stripped to known counters.
     #[test]
@@ -3103,10 +3158,11 @@ v out = load(\"data/p.csv\") :: Patient |> select([name, patient_id, age_band]);
         )
         .await;
 
-        let (status, body) = result.err().expect("violating code was not rejected");
+        let (status, body) =
+            read_exec_err(result.err().expect("violating code was not rejected")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(!body.0.success);
-        let policy = body.0.policy.as_ref().expect("no policy report");
+        assert_eq!(body["success"], json!(false));
+        let policy = body.get("policy").expect("no policy report");
         assert_eq!(policy["safe_to_execute"], serde_json::Value::Bool(false));
         assert!(
             policy["violations"]
@@ -3153,7 +3209,8 @@ v out = load(\"data/p.csv\") :: Patient |> select([name, patient_id, age_band]);
         )
         .await;
 
-        let (status, _) = result.err().expect("unparseable code was not rejected");
+        let (status, _) =
+            read_exec_err(result.err().expect("unparseable code was not rejected")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(guardrail::runner_invocations(), before);
     }
@@ -3172,10 +3229,10 @@ v out = load(\"data/p.csv\") :: Patient |> select([name, patient_id, age_band]);
             }),
         )
         .await;
-        let (status, body) = result.err().expect("secret key passed the gate");
+        let (status, body) = read_exec_err(result.err().expect("secret key passed the gate")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         // The report must not contain the original key.
-        let serialized = serde_json::to_string(&body.0.policy).unwrap_or_default();
+        let serialized = serde_json::to_string(&body["policy"]).unwrap_or_default();
         assert!(
             !serialized.contains("AKIAIOSFODNN7EXAMPLE"),
             "original secret key leaked in the report"
@@ -3255,12 +3312,23 @@ v out = load(\"data/p.csv\") :: Patient |> select([name, patient_id, age_band]);
                 code: "type P = { a: string }; v x = load(\"data/a.csv\") :: P;".to_string(),
             }),
         ));
-        let (status, body) = result.err().expect("execution allowed without a permit");
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let resp = result.err().expect("execution allowed without a permit");
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+            "capacity 429 must advertise Retry-After"
+        );
+        let bytes = rt
+            .block_on(axum::body::to_bytes(resp.into_body(), usize::MAX))
+            .expect("read body");
+        let body: Value = serde_json::from_slice(&bytes).expect("json body");
         assert!(
-            body.0.error.as_deref().unwrap_or("").contains("capacity"),
+            body["error"].as_str().unwrap_or("").contains("capacity"),
             "no error message: {:?}",
-            body.0.error
+            body["error"]
         );
     }
 
@@ -3287,14 +3355,25 @@ v out = load(\"data/p.csv\") :: Patient |> select([name, patient_id, age_band]);
         )
         .await;
 
-        let (status, body) = result
+        let resp = result
             .err()
             .expect("execution proceeded despite a held reservation");
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+            "reservation 429 must advertise Retry-After"
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let body: Value = serde_json::from_slice(&bytes).expect("json body");
         assert!(
-            body.0.error.as_deref().unwrap_or("").contains("in flight"),
+            body["error"].as_str().unwrap_or("").contains("in flight"),
             "no error message: {:?}",
-            body.0.error
+            body["error"]
         );
         assert_eq!(
             guardrail::runner_invocations(),
@@ -3313,6 +3392,55 @@ v out = load(\"data/p.csv\") :: Patient |> select([name, patient_id, age_band]);
                 .reserve_dp_budget(&tenant, 10.0, 1e-4, 0, 3600)
                 .expect("reserve after release")
                 .is_some()
+        );
+    }
+
+    /// Cross-instance reservation contention that clears within the retry budget is
+    /// waited out instead of failing closed (issue C2).
+    #[tokio::test]
+    async fn reserve_dp_budget_retries_transient_contention() {
+        let store = test_state().store;
+        let tenant = format!("dp-retry-{}", std::process::id());
+        // A peer holds the reservation; it is released on the third attempt.
+        let held = store
+            .reserve_dp_budget(&tenant, 10.0, 1e-4, 0, 3600)
+            .expect("reserve")
+            .expect("granted");
+        let mut attempts = 0u32;
+        let result = reserve_dp_budget_with_retry(|| {
+            attempts += 1;
+            if attempts >= 3 {
+                store
+                    .settle_dp_reservation(&tenant, &held.id, 0.0, 0.0, 0)
+                    .expect("release");
+            }
+            store.reserve_dp_budget(&tenant, 10.0, 1e-4, 0, 3600)
+        })
+        .await
+        .expect("no storage error");
+        assert!(
+            result.is_some(),
+            "retry must succeed once the peer releases"
+        );
+        assert_eq!(attempts, 3, "must retry after each transient hold");
+    }
+
+    /// A reservation held past the retry budget fails closed (`None`) (issue C2).
+    #[tokio::test]
+    async fn reserve_dp_budget_gives_up_after_retries() {
+        let store = test_state().store;
+        let tenant = format!("dp-retry-giveup-{}", std::process::id());
+        let _held = store
+            .reserve_dp_budget(&tenant, 10.0, 1e-4, 0, 3600)
+            .expect("reserve")
+            .expect("granted");
+        let result =
+            reserve_dp_budget_with_retry(|| store.reserve_dp_budget(&tenant, 10.0, 1e-4, 0, 3600))
+                .await
+                .expect("no storage error");
+        assert!(
+            result.is_none(),
+            "a persistently held reservation must fail closed"
         );
     }
 
@@ -4981,7 +5109,7 @@ v x = load(\"examples/data/seoul_air_2024.csv\") :: AQ
             }),
         )
         .await;
-        let (status, _) = result.err().expect("tenant policy was not applied");
+        let (status, _) = read_exec_err(result.err().expect("tenant policy was not applied")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(guardrail::runner_invocations(), before);
     }
