@@ -210,6 +210,14 @@ fn ensure_schema(conn: &Connection) -> Result<(), String> {
             spent_epsilon_before REAL NOT NULL DEFAULT 0,
             spent_delta_before REAL NOT NULL DEFAULT 0,
             reset_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS dp_stale_settle_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant TEXT NOT NULL,
+            reservation_id TEXT NOT NULL,
+            epsilon REAL NOT NULL DEFAULT 0,
+            delta REAL NOT NULL DEFAULT 0,
+            settled_at INTEGER NOT NULL
         );",
     )
     .map_err(|e| format!("failed to create store schema: {e}"))?;
@@ -322,6 +330,27 @@ pub struct DpResetRecord {
     pub spent_delta_before: f64,
     /// Unix epoch seconds
     pub reset_at: i64,
+}
+
+/// One append-only record of a *stale* DP reservation settle (2026-12-04).
+///
+/// A stale settle is one whose `reservation_id` matched no live reservation — the
+/// reservation had already expired and been reclaimed by another instance. The
+/// spend is still billed (the ledger must account for every DP release that
+/// actually happened), but the settle must not release the new holder's
+/// reservation. Recording the stale token here keeps that "billed but not
+/// released" event auditable even though `dp_reservation` no longer holds it.
+#[derive(Debug, Clone, Serialize)]
+pub struct DpStaleSettleRecord {
+    pub id: i64,
+    pub tenant: String,
+    pub reservation_id: String,
+    /// The ε billed by the stale settle.
+    pub epsilon: f64,
+    /// The δ billed by the stale settle.
+    pub delta: f64,
+    /// Unix epoch seconds
+    pub settled_at: i64,
 }
 
 /// One append-only record of a per-tenant policy-history retention-window
@@ -866,7 +895,9 @@ impl Store {
     /// stale settle (its reservation was reclaimed after the TTL expired) cannot
     /// release a newer holder's reservation. `epsilon`/`delta` are the spend the
     /// run actually consumed (0 for a run with no `withDp`), and an elapsed window
-    /// is rolled before it is billed.
+    /// is rolled before it is billed. A stale settle is appended to
+    /// `dp_stale_settle_history` in the same transaction so the billed-but-not-
+    /// released event stays auditable (2026-12-04).
     pub fn settle_dp_reservation(
         &self,
         tenant: &str,
@@ -899,11 +930,24 @@ impl Store {
             )
             .map_err(|e| format!("failed to update dp budget: {e}"))?;
         }
-        tx.execute(
-            "DELETE FROM dp_reservation WHERE tenant = ?1 AND reservation_id = ?2",
-            params![tenant, reservation_id],
-        )
-        .map_err(|e| format!("failed to release dp reservation: {e}"))?;
+        let released = tx
+            .execute(
+                "DELETE FROM dp_reservation WHERE tenant = ?1 AND reservation_id = ?2",
+                params![tenant, reservation_id],
+            )
+            .map_err(|e| format!("failed to release dp reservation: {e}"))?;
+        if released == 0 {
+            // No live reservation matched the token: it was reclaimed after its TTL
+            // expired. The spend above is still billed; record the stale token so
+            // the "billed but not released" event is auditable (2026-12-04).
+            tx.execute(
+                "INSERT INTO dp_stale_settle_history
+                     (tenant, reservation_id, epsilon, delta, settled_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![tenant, reservation_id, epsilon, delta, now],
+            )
+            .map_err(|e| format!("failed to record stale dp settle: {e}"))?;
+        }
         tx.commit()
             .map_err(|e| format!("failed to commit dp settle transaction: {e}"))?;
         Ok(())
@@ -1029,6 +1073,48 @@ impl Store {
             .map_err(|e| format!("failed to read dp reset history: {e}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("failed to read dp reset history: {e}"))
+    }
+
+    /// Lists a tenant's stale DP reservation settles newest-first (2026-12-04).
+    ///
+    /// Tenant-scoped like the reservations themselves, so one tenant's stale
+    /// tokens are never visible to another. The rows are append-only.
+    /// `limit`/`offset` page the newest-first list; when `before` is set the page
+    /// is selected by id cursor (`id < before`) instead, matching the reset/window
+    /// history contract.
+    pub fn list_dp_stale_settles(
+        &self,
+        tenant: &str,
+        limit: usize,
+        offset: usize,
+        before: Option<i64>,
+    ) -> Result<Vec<DpStaleSettleRecord>, String> {
+        let guard = self.open()?;
+        let conn = guard.as_ref().expect("open guarantees Some");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, tenant, reservation_id, epsilon, delta, settled_at
+                 FROM dp_stale_settle_history WHERE tenant = ?1 AND (?4 IS NULL OR id < ?4)
+                 ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+            )
+            .map_err(|e| format!("failed to prepare dp stale settle history: {e}"))?;
+        let rows = stmt
+            .query_map(
+                params![tenant, limit as i64, offset as i64, before],
+                |row| {
+                    Ok(DpStaleSettleRecord {
+                        id: row.get(0)?,
+                        tenant: row.get(1)?,
+                        reservation_id: row.get(2)?,
+                        epsilon: row.get(3)?,
+                        delta: row.get(4)?,
+                        settled_at: row.get(5)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("failed to read dp stale settle history: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("failed to read dp stale settle history: {e}"))
     }
 
     /// Returns the tenant's stored DP window override in seconds, if any — issue C2.
@@ -3297,6 +3383,33 @@ mod tests {
                 .expect("reserve")
                 .is_none(),
             "stale settle must not release the fresh holder's reservation"
+        );
+
+        // The stale token is recorded so the "billed but not released" event is
+        // auditable (2026-12-04), and the record is tenant-scoped.
+        let stale_rows = store
+            .list_dp_stale_settles("a", 50, 0, None)
+            .expect("stale history");
+        assert_eq!(stale_rows.len(), 1);
+        assert_eq!(stale_rows[0].reservation_id, stale.id);
+        assert!((stale_rows[0].epsilon - 3.0).abs() < 1e-12);
+        assert!(
+            store
+                .list_dp_stale_settles("b", 50, 0, None)
+                .expect("other tenant")
+                .is_empty()
+        );
+
+        // Releasing a live reservation is not stale and records nothing.
+        store
+            .settle_dp_reservation("a", &fresh.id, 0.0, 0.0, 0)
+            .expect("fresh settle");
+        assert_eq!(
+            store
+                .list_dp_stale_settles("a", 50, 0, None)
+                .expect("stale history")
+                .len(),
+            1
         );
 
         let _ = std::fs::remove_dir_all(db.parent().unwrap());

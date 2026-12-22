@@ -599,6 +599,10 @@ async fn main() {
         .route("/dp/budget/reset", post(handle_dp_budget_reset))
         .route("/dp/budget/history", get(handle_dp_reset_history))
         .route(
+            "/dp/budget/stale-settle/history",
+            get(handle_dp_stale_settle_history),
+        )
+        .route(
             "/dp/budget/window",
             put(handle_dp_window_set).delete(handle_dp_window_clear),
         )
@@ -2565,6 +2569,37 @@ async fn handle_dp_reset_history(
     })))
 }
 
+/// Returns the tenant's append-only stale DP reservation settle history —
+/// 2026-12-04.
+///
+/// A stale settle is one whose reservation had already expired and been reclaimed;
+/// the spend was billed but the newer holder's reservation was not released.
+/// `?limit=&offset=` page the newest-first list; `?cursor=<id>` selects the page
+/// by id instead (`next_cursor` in the response feeds the next call).
+async fn handle_dp_stale_settle_history(
+    State(state): State<AppState>,
+    Extension(tenant): Extension<String>,
+    Query(page): Query<PolicyHistoryQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let tenant = tenant_str(tenant.as_str());
+    let limit = page.limit();
+    let cursor = page.cursor();
+    let offset = if cursor.is_some() { 0 } else { page.offset() };
+    let settles = state
+        .store
+        .list_dp_stale_settles(tenant, limit, offset, cursor)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let next_cursor = settles.last().map(|r| r.id);
+    Ok(Json(json!({
+        "tenant": tenant,
+        "limit": limit,
+        "offset": offset,
+        "cursor": cursor,
+        "next_cursor": next_cursor,
+        "stale_settles": settles,
+    })))
+}
+
 /// Request body for `PUT /dp/budget/window`.
 #[derive(Deserialize)]
 struct DpWindowRequest {
@@ -3831,6 +3866,74 @@ v x = load(\"examples/data/seoul_air_2024.csv\") :: AQ
         .0;
         let rows = second["resets"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
+        assert!(rows[0]["id"].as_i64().unwrap() < next);
+    }
+
+    /// `GET /dp/budget/stale-settle/history` exposes stale reservation settles,
+    /// newest-first, and shares the cursor contract (2026-12-04).
+    #[tokio::test]
+    async fn dp_stale_settle_history_endpoint_lists_and_pages() {
+        let state = test_state();
+        let tenant = format!("dp-stale-{}", std::process::id());
+
+        // Empty before any stale settle.
+        let empty = handle_dp_stale_settle_history(
+            State(state.clone()),
+            Extension(tenant.clone()),
+            Query(PolicyHistoryQuery {
+                limit: None,
+                offset: None,
+                cursor: None,
+            }),
+        )
+        .await
+        .expect("history")
+        .0;
+        assert_eq!(empty["tenant"], json!(tenant));
+        assert_eq!(empty["stale_settles"], json!([]));
+
+        // Settling a token whose reservation is already gone is stale: it is billed
+        // and recorded.
+        for eps in [1.0_f64, 2.0] {
+            state
+                .store
+                .settle_dp_reservation(&tenant, "gone-token", eps, 0.0, 0)
+                .expect("stale settle");
+        }
+
+        let first = handle_dp_stale_settle_history(
+            State(state.clone()),
+            Extension(tenant.clone()),
+            Query(PolicyHistoryQuery {
+                limit: Some(1),
+                offset: None,
+                cursor: None,
+            }),
+        )
+        .await
+        .expect("first page")
+        .0;
+        let rows = first["stale_settles"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["reservation_id"], json!("gone-token"));
+        assert_eq!(rows[0]["epsilon"], json!(2.0));
+        let next = first["next_cursor"].as_i64().expect("next cursor");
+
+        let second = handle_dp_stale_settle_history(
+            State(state),
+            Extension(tenant),
+            Query(PolicyHistoryQuery {
+                limit: Some(1),
+                offset: None,
+                cursor: Some(next),
+            }),
+        )
+        .await
+        .expect("second page")
+        .0;
+        let rows = second["stale_settles"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["epsilon"], json!(1.0));
         assert!(rows[0]["id"].as_i64().unwrap() < next);
     }
 

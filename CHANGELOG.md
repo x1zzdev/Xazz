@@ -9,6 +9,16 @@ Versioning: [Semantic Versioning](https://semver.org/)
 
 ## [Unreleased]
 
+### Added — DP stale settle 감사 이력 `GET /dp/budget/stale-settle/history` (2026-12-04)
+
+- 회수(reclaim) 후 도착한 stale DP 예약 정산을 신규 테이블 `dp_stale_settle_history`에
+  기록한다. spend 는 청구되지만 새 홀더의 예약은 해제하지 않는다 — 이 "청구됨·미해제"
+  이벤트를 예약 id·청구 ε/δ·시각과 함께 감사 가능하게 남긴다
+- `GET /dp/budget/stale-settle/history` 가 테넌트 스코프로 최신순 조회하며, 기존 이력
+  엔드포인트와 동일한 `?limit=`/`?offset=`/`?cursor=` 커서 계약을 따른다
+- 테스트: 정산 시 stale 기록·정상 정산 미기록·테넌트 스코프(단위), 엔드포인트 커서
+  페이지네이션. 문서: `SERVER.md` 엔드포인트 표 + 커서 계약, `dp-spec.md` 갱신
+
 ### Added — 별도 실행 `predict(<Model>)` 가 체크포인트를 로드 (issue #165)
 
 - `train` 없이 `predict(<Model>)` 만 있는 프로그램에서 런타임이 이전 실행이 남긴

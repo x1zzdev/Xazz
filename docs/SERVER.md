@@ -110,6 +110,7 @@ gate endpoints' rules and payloads are detailed in
 | `GET` | `/dp/budget` | Tenant ε/δ budget status: spent/remaining, in-flight reservations, effective window (`window_source: "tenant" \| "global"`) |
 | `POST` | `/dp/budget/reset` | Zero the tenant's accrued DP spend (audited; admins may delegate via `X-Xazz-Actor`) |
 | `GET` | `/dp/budget/history` | DP budget reset history (`?limit=` / `?offset=` / `?cursor=`) |
+| `GET` | `/dp/budget/stale-settle/history` | Stale reservation-settle history: tokens billed after their reservation was reclaimed (`?limit=` / `?offset=` / `?cursor=`) |
 | `PUT` / `DELETE` | `/dp/budget/window` | Set / clear a per-tenant rolling budget window (`window_secs`; `0` disables) |
 | `GET` | `/dp/budget/window/history` | Window-override change history (`?limit=` / `?offset=` / `?cursor=`) |
 
@@ -118,7 +119,8 @@ gate endpoints' rules and payloads are detailed in
 > router and are not part of the public API.
 
 History endpoints — `/security/policy/history`, `/security/policy/history/ttl/history`,
-`/dp/budget/history`, and `/dp/budget/window/history` — share one pagination contract.
+`/dp/budget/history`, `/dp/budget/window/history`, and
+`/dp/budget/stale-settle/history` — share one pagination contract.
 `?limit=` (default 100, clamped to 500) and `?offset=` page the newest-first list;
 `?cursor=<id>` pages by id instead (returns rows with `id < cursor`) and ignores
 `offset`, avoiding a deep `OFFSET` scan on large histories. Each response echoes
