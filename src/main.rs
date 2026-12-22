@@ -1118,8 +1118,6 @@ mod run_marker_tests {
         assert!(m.training.is_none());
     }
 
-
-
     #[test]
     fn malformed_markers_are_ignored_without_panicking() {
         let stdout = "[xazz:dp] {not json\n[xazz:dp]\nalso not json\n[xazz:result] nope\n";
