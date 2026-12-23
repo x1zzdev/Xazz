@@ -668,12 +668,12 @@ mod tests {
             request.starts_with("PUT /dp/budget/window HTTP/1.1\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Tenant: acme\r\n"), "{request}");
+        assert!(request.contains("x-xazz-tenant: acme\r\n"), "{request}");
         assert!(
-            request.contains("Authorization: Bearer secret\r\n"),
+            request.contains("authorization: Bearer secret\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Actor: admin\r\n"), "{request}");
+        assert!(request.contains("x-xazz-actor: admin\r\n"), "{request}");
         assert!(
             request.ends_with(r#"{"window_secs":86400}"#),
             "body must carry the requested window: {request}"
@@ -694,12 +694,12 @@ mod tests {
             request.starts_with("DELETE /dp/budget/window HTTP/1.1\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Tenant: acme\r\n"), "{request}");
+        assert!(request.contains("x-xazz-tenant: acme\r\n"), "{request}");
         assert!(
-            request.contains("Authorization: Bearer secret\r\n"),
+            request.contains("authorization: Bearer secret\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Actor: admin\r\n"), "{request}");
+        assert!(request.contains("x-xazz-actor: admin\r\n"), "{request}");
     }
 
     #[test]
@@ -716,9 +716,9 @@ mod tests {
             request.starts_with("GET /dp/budget/window/history?cursor=42&limit=10 HTTP/1.1\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Tenant: acme\r\n"), "{request}");
+        assert!(request.contains("x-xazz-tenant: acme\r\n"), "{request}");
         assert!(
-            request.contains("Authorization: Bearer secret\r\n"),
+            request.contains("authorization: Bearer secret\r\n"),
             "{request}"
         );
     }
@@ -737,13 +737,13 @@ mod tests {
             request.starts_with("GET /dp/budget HTTP/1.1\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Tenant: acme\r\n"), "{request}");
+        assert!(request.contains("x-xazz-tenant: acme\r\n"), "{request}");
         assert!(
-            request.contains("Authorization: Bearer secret\r\n"),
+            request.contains("authorization: Bearer secret\r\n"),
             "{request}"
         );
         assert!(
-            !request.contains("X-Xazz-Actor"),
+            !request.contains("x-xazz-actor"),
             "budget is read-only and must not send an actor: {request}"
         );
     }
@@ -762,12 +762,12 @@ mod tests {
             request.starts_with("POST /dp/budget/reset HTTP/1.1\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Tenant: acme\r\n"), "{request}");
+        assert!(request.contains("x-xazz-tenant: acme\r\n"), "{request}");
         assert!(
-            request.contains("Authorization: Bearer secret\r\n"),
+            request.contains("authorization: Bearer secret\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Actor: admin\r\n"), "{request}");
+        assert!(request.contains("x-xazz-actor: admin\r\n"), "{request}");
     }
 
     #[test]
@@ -784,13 +784,13 @@ mod tests {
             request.starts_with("GET /dp/budget/history HTTP/1.1\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Tenant: acme\r\n"), "{request}");
+        assert!(request.contains("x-xazz-tenant: acme\r\n"), "{request}");
         assert!(
-            request.contains("Authorization: Bearer secret\r\n"),
+            request.contains("authorization: Bearer secret\r\n"),
             "{request}"
         );
         assert!(
-            !request.contains("X-Xazz-Actor"),
+            !request.contains("x-xazz-actor"),
             "reset-history is read-only and must not send an actor: {request}"
         );
     }
@@ -822,13 +822,13 @@ mod tests {
             request.starts_with("GET /dp/budget/stale-settle/history HTTP/1.1\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Tenant: acme\r\n"), "{request}");
+        assert!(request.contains("x-xazz-tenant: acme\r\n"), "{request}");
         assert!(
-            request.contains("Authorization: Bearer secret\r\n"),
+            request.contains("authorization: Bearer secret\r\n"),
             "{request}"
         );
         assert!(
-            !request.contains("X-Xazz-Actor"),
+            !request.contains("x-xazz-actor"),
             "stale-settle-history is read-only and must not send an actor: {request}"
         );
     }

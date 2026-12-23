@@ -224,12 +224,12 @@ mod tests {
             request.starts_with("PUT /security/policy/history/ttl HTTP/1.1\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Tenant: acme\r\n"), "{request}");
+        assert!(request.contains("x-xazz-tenant: acme\r\n"), "{request}");
         assert!(
-            request.contains("Authorization: Bearer secret\r\n"),
+            request.contains("authorization: Bearer secret\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Actor: admin\r\n"), "{request}");
+        assert!(request.contains("x-xazz-actor: admin\r\n"), "{request}");
         assert!(
             request.ends_with(r#"{"ttl_secs":86400}"#),
             "body must carry the requested window: {request}"
@@ -250,12 +250,12 @@ mod tests {
             request.starts_with("DELETE /security/policy/history/ttl HTTP/1.1\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Tenant: acme\r\n"), "{request}");
+        assert!(request.contains("x-xazz-tenant: acme\r\n"), "{request}");
         assert!(
-            request.contains("Authorization: Bearer secret\r\n"),
+            request.contains("authorization: Bearer secret\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Actor: admin\r\n"), "{request}");
+        assert!(request.contains("x-xazz-actor: admin\r\n"), "{request}");
     }
 
     #[test]

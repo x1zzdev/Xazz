@@ -9,6 +9,19 @@ Versioning: [Semantic Versioning](https://semver.org/)
 
 ## [Unreleased]
 
+### Added — CLI 정책/레지스트리 명령의 네이티브 HTTPS (ureq/rustls, 2026-12-23)
+
+- `xazz registry deploy`/`undeploy`·`policy-status`·`policy-ttl`·`dp` 명령이 쓰는
+  `src/http.rs`를 std 전용(`http://` 전용)에서 `ureq`(rustls/ring) 기반으로 교체해
+  `--server https://…`를 네이티브로 지원한다(리버스 프록시 없이 원격 TLS 서버 연결).
+  Tokio/Polars 미링크(CLI 경량 제약)는 유지한다
+- 비2xx 응답은 오류가 아니라 상태 코드·본문으로 반환해 호출부가 서버 메시지를 그대로
+  보여준다. 헤더 인젝션(개행)은 네트워크 호출 전에 거부하고 타임아웃은 30초다
+- 의존성: `deny.toml`에 `ISC`·`CDLA-Permissive-2.0` 허용 추가, `webpki-roots` 1.0.10·
+  `rustls-webpki` 0.103.16으로 잠금 갱신(RUSTSEC-2026-0382 회피)
+- 검증: `xazz` 83 tests(상태/본문 파싱·헤더 전송·인젝션 거부), `https://example.com`
+  실측 404 응답 확인
+
 ### Added — CLI `xazz dp stale-settle-history` (2026-12-04)
 
 - `xazz dp stale-settle-history --tenant T [--cursor ID] [--limit N] [--json]`가

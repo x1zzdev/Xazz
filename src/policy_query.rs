@@ -308,9 +308,9 @@ mod tests {
             request.starts_with("GET /security/policy/history/ttl HTTP/1.1\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Tenant: acme\r\n"), "{request}");
+        assert!(request.contains("x-xazz-tenant: acme\r\n"), "{request}");
         assert!(
-            request.contains("Authorization: Bearer secret\r\n"),
+            request.contains("authorization: Bearer secret\r\n"),
             "{request}"
         );
     }

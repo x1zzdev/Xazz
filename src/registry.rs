@@ -664,12 +664,12 @@ mod tests {
             request.starts_with("PUT /security/policy HTTP/1.1\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Tenant: acme\r\n"), "{request}");
+        assert!(request.contains("x-xazz-tenant: acme\r\n"), "{request}");
         assert!(
-            request.contains("Authorization: Bearer secret\r\n"),
+            request.contains("authorization: Bearer secret\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Actor: admin\r\n"), "{request}");
+        assert!(request.contains("x-xazz-actor: admin\r\n"), "{request}");
         assert!(
             request.ends_with(find("healthcare").unwrap().source),
             "body must be the embedded pack"
@@ -689,7 +689,7 @@ mod tests {
             request.starts_with("PUT /security/policy HTTP/1.1\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Tenant: acme\r\n"), "{request}");
+        assert!(request.contains("x-xazz-tenant: acme\r\n"), "{request}");
         assert!(
             request.ends_with(pack),
             "body must be the local policy file contents"
@@ -723,12 +723,12 @@ mod tests {
             request.starts_with("DELETE /security/policy HTTP/1.1\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Tenant: acme\r\n"), "{request}");
+        assert!(request.contains("x-xazz-tenant: acme\r\n"), "{request}");
         assert!(
-            request.contains("Authorization: Bearer secret\r\n"),
+            request.contains("authorization: Bearer secret\r\n"),
             "{request}"
         );
-        assert!(request.contains("X-Xazz-Actor: admin\r\n"), "{request}");
+        assert!(request.contains("x-xazz-actor: admin\r\n"), "{request}");
     }
 
     #[test]

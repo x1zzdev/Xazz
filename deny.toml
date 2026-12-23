@@ -25,6 +25,10 @@ allow = [
     "Unicode-3.0",
     "Unlicense",
     "BSL-1.0",
+    "ISC",
+    # webpki-roots (ureq → rustls trust anchors) — permissive data license,
+    # Apache-2.0 compatible.
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
 
