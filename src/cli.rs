@@ -251,7 +251,10 @@ pub enum Commands {
     /// reads the tenant's current spend/remaining envelope (`GET /dp/budget`).
     /// `xazz dp reset` clears the tenant's ledger (`POST /dp/budget/reset`, admin
     /// `--actor` for a delegated reset) and `xazz dp reset-history` reads the
-    /// append-only reset log (`GET /dp/budget/history`). All are tenant-scoped
+    /// append-only reset log (`GET /dp/budget/history`); `xazz dp
+    /// stale-settle-history` reads the append-only log of stale reservation settles
+    /// — those whose reservation had already expired and been reclaimed
+    /// (`GET /dp/budget/stale-settle/history`, 2026-12-04). All are tenant-scoped
     /// (sent as X-Xazz-Tenant).
     ///
     /// Example: xazz dp window set --window-secs 86400 --tenant acme --token $TOKEN
@@ -265,6 +268,8 @@ pub enum Commands {
     /// Example: xazz dp reset --tenant acme --token $TOKEN
     ///
     /// Example: xazz dp reset-history --tenant acme --json
+    ///
+    /// Example: xazz dp stale-settle-history --tenant acme --json
     Dp {
         #[command(subcommand)]
         action: DpAction,
@@ -403,6 +408,40 @@ pub enum DpAction {
         cursor: Option<i64>,
 
         /// Maximum number of reset records to return (server-clamped)
+        #[arg(long)]
+        limit: Option<usize>,
+
+        /// Print the server's JSON body verbatim instead of a human summary
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Read the tenant's append-only stale DP reservation settle history
+    ///
+    /// A stale settle is one whose reservation had already expired and been
+    /// reclaimed: the spend was billed but the newer holder's reservation was not
+    /// released (2026-12-04).
+    ///
+    /// Example: xazz dp stale-settle-history --tenant acme --json
+    /// Example: xazz dp stale-settle-history --tenant acme --cursor 42 --limit 10 --json
+    StaleSettleHistory {
+        /// Xazz server base URL
+        #[arg(long, default_value = "http://127.0.0.1:8005")]
+        server: String,
+
+        /// Target tenant namespace (sent as X-Xazz-Tenant). No-op when the server uses a single token (XAZZ_SERVER_TOKEN): it runs with an empty tenant (see docs/SERVER.md)
+        #[arg(long)]
+        tenant: String,
+
+        /// Bearer token — defaults to XAZZ_ADMIN_TOKEN, then XAZZ_SERVER_TOKEN
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Return rows strictly older than this id (from a previous next_cursor)
+        #[arg(long)]
+        cursor: Option<i64>,
+
+        /// Maximum number of stale settle records to return (server-clamped)
         #[arg(long)]
         limit: Option<usize>,
 

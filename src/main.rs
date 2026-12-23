@@ -589,6 +589,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     limit,
                     json,
                 ),
+                cli::DpAction::StaleSettleHistory {
+                    server,
+                    tenant,
+                    token,
+                    cursor,
+                    limit,
+                    json,
+                } => dp_window::stale_settle_history(
+                    &server,
+                    &tenant,
+                    token.as_deref(),
+                    cursor,
+                    limit,
+                    json,
+                ),
             };
             if code != 0 {
                 std::process::exit(code);

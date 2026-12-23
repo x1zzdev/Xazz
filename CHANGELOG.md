@@ -9,6 +9,15 @@ Versioning: [Semantic Versioning](https://semver.org/)
 
 ## [Unreleased]
 
+### Added — CLI `xazz dp stale-settle-history` (2026-12-04)
+
+- `xazz dp stale-settle-history --tenant T [--cursor ID] [--limit N] [--json]`가
+  `GET /dp/budget/stale-settle/history`를 조회해 회수(reclaim) 후 도착한 stale DP
+  예약 정산을 최신순으로 보여준다. 기존 이력 명령(`dp reset-history`)과 동일한
+  커서 계약(`--cursor`/`--limit`, `next_cursor`)과 사람용 요약/`--json` 출력을 따른다
+- 읽기 전용이라 `X-Xazz-Actor`를 보내지 않는다. 테스트: 엔드포인트 조인·테넌트
+  스코프(actor 미전송)·커서/리밋·오류 상태·로컬 검증 실패
+
 ### Added — DP stale settle 감사 이력 `GET /dp/budget/stale-settle/history` (2026-12-04)
 
 - 회수(reclaim) 후 도착한 stale DP 예약 정산을 신규 테이블 `dp_stale_settle_history`에

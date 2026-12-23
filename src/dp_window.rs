@@ -41,6 +41,11 @@ pub fn reset_history_endpoint(server: &str) -> String {
     format!("{}/dp/budget/history", base(server))
 }
 
+/// `GET /dp/budget/stale-settle/history` on `server`.
+pub fn stale_settle_history_endpoint(server: &str) -> String {
+    format!("{}/dp/budget/stale-settle/history", base(server))
+}
+
 /// Trims `server` and strips any trailing slash so endpoint joins are stable.
 fn base(server: &str) -> &str {
     server.trim().trim_end_matches('/')
@@ -269,6 +274,46 @@ pub fn reset_history(
     }
 }
 
+/// `xazz dp stale-settle-history --tenant T [--server URL] [--token TOK] [--cursor ID] [--limit N] [--json]`
+///
+/// Reads the tenant's append-only stale DP reservation settle log through the
+/// server's `GET /dp/budget/stale-settle/history` endpoint (2026-12-04). A stale
+/// settle is one whose reservation had already expired and been reclaimed: the
+/// spend was billed but the newer holder's reservation was not released.
+/// `--cursor`/`--limit` page the newest-first log by id cursor. With `--json` the
+/// server body is echoed verbatim; otherwise a short human summary is printed.
+pub fn stale_settle_history(
+    server: &str,
+    tenant: &str,
+    token: Option<&str>,
+    cursor: Option<i64>,
+    limit: Option<usize>,
+    json: bool,
+) -> i32 {
+    let (tenant, token) = match prepare(server, tenant, token, "dp stale-settle-history") {
+        Ok(parts) => parts,
+        Err(code) => return code,
+    };
+    let endpoint = with_paging(stale_settle_history_endpoint(server), cursor, limit);
+    let headers = auth_headers(&token, tenant, None);
+
+    match http::get_json(&endpoint, &headers) {
+        Ok(resp) if (200..300).contains(&resp.status) => {
+            if json {
+                println!("{}", resp.body.trim());
+            } else {
+                print_stale_settle_history(&resp.body);
+            }
+            0
+        }
+        Ok(resp) => report_status_error("dp stale-settle-history", resp.status, tenant, &resp.body),
+        Err(e) => {
+            eprintln!("[xazz] dp stale-settle-history: failed — {e}");
+            1
+        }
+    }
+}
+
 /// Validates the shared arguments and returns the trimmed `(tenant, token)`.
 ///
 /// `label` names the command in error output (e.g. `dp window set`, `dp budget`).
@@ -458,6 +503,37 @@ fn print_reset_history(body: &str) {
     }
 }
 
+/// Prints a short human summary of a `GET /dp/budget/stale-settle/history`
+/// response body (2026-12-04).
+fn print_stale_settle_history(body: &str) {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        // A non-JSON body is unexpected, but echo it rather than swallow it.
+        println!("{}", body.trim());
+        return;
+    };
+
+    let field = |key: &str| value.get(key).cloned().unwrap_or(Value::Null);
+    println!("tenant      : {}", field("tenant"));
+    println!("limit/offset: {} / {}", field("limit"), field("offset"));
+    println!("next_cursor : {}", field("next_cursor"));
+    println!("─────────────────────────────────────────────");
+    for record in value
+        .get("stale_settles")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        println!(
+            "#{} reservation {} — ε {} / δ {} at {}",
+            record.get("id").unwrap_or(&Value::Null),
+            record.get("reservation_id").unwrap_or(&Value::Null),
+            record.get("epsilon").unwrap_or(&Value::Null),
+            record.get("delta").unwrap_or(&Value::Null),
+            record.get("settled_at").unwrap_or(&Value::Null),
+        );
+    }
+}
+
 /// Reports a non-2xx response, echoing the server body when present.
 fn report_status_error(label: &str, status: u16, tenant: &str, body: &str) -> i32 {
     eprintln!("[xazz] {label}: server returned HTTP {status} for tenant '{tenant}'");
@@ -494,6 +570,10 @@ mod tests {
         assert_eq!(
             reset_history_endpoint("http://host/"),
             "http://host/dp/budget/history"
+        );
+        assert_eq!(
+            stale_settle_history_endpoint("http://host/"),
+            "http://host/dp/budget/stale-settle/history"
         );
     }
 
@@ -729,6 +809,46 @@ mod tests {
     }
 
     #[test]
+    fn stale_settle_history_gets_tenant_endpoint_without_actor() {
+        let (server, rx) = spawn_server(
+            "HTTP/1.1 200 OK",
+            r#"{"tenant":"acme","stale_settles":[{"id":2,"tenant":"acme","reservation_id":"gone","epsilon":3.0,"delta":0.0,"settled_at":43}]}"#,
+        );
+        let code = stale_settle_history(&server, "acme", Some("secret"), None, None, false);
+        assert_eq!(code, 0);
+
+        let request = rx.recv().expect("captured request");
+        assert!(
+            request.starts_with("GET /dp/budget/stale-settle/history HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(request.contains("X-Xazz-Tenant: acme\r\n"), "{request}");
+        assert!(
+            request.contains("Authorization: Bearer secret\r\n"),
+            "{request}"
+        );
+        assert!(
+            !request.contains("X-Xazz-Actor"),
+            "stale-settle-history is read-only and must not send an actor: {request}"
+        );
+    }
+
+    #[test]
+    fn stale_settle_history_sends_cursor_and_limit() {
+        let (server, rx) =
+            spawn_server("HTTP/1.1 200 OK", r#"{"tenant":"acme","stale_settles":[]}"#);
+        let code = stale_settle_history(&server, "acme", Some("secret"), Some(42), Some(10), false);
+        assert_eq!(code, 0);
+
+        let request = rx.recv().expect("captured request");
+        assert!(
+            request
+                .starts_with("GET /dp/budget/stale-settle/history?cursor=42&limit=10 HTTP/1.1\r\n"),
+            "{request}"
+        );
+    }
+
+    #[test]
     fn reports_server_error_status() {
         let (server, _rx) = spawn_server("HTTP/1.1 400 Bad Request", r#"{"error":"bad"}"#);
         assert_eq!(set(&server, "acme", 1, Some("secret"), None), 1);
@@ -752,6 +872,13 @@ mod tests {
             spawn_server("HTTP/1.1 500 Internal Server Error", r#"{"error":"boom"}"#);
         assert_eq!(
             reset_history(&server, "acme", Some("secret"), None, None, true),
+            1
+        );
+
+        let (server, _rx) =
+            spawn_server("HTTP/1.1 500 Internal Server Error", r#"{"error":"boom"}"#);
+        assert_eq!(
+            stale_settle_history(&server, "acme", Some("secret"), None, None, true),
             1
         );
     }
@@ -785,6 +912,11 @@ mod tests {
         );
         assert_eq!(
             reset_history("  ", "acme", Some("secret"), None, None, false),
+            1,
+            "empty server must fail locally"
+        );
+        assert_eq!(
+            stale_settle_history("  ", "acme", Some("secret"), None, None, false),
             1,
             "empty server must fail locally"
         );
@@ -822,6 +954,11 @@ mod tests {
             1,
             "missing token must fail locally"
         );
+        assert_eq!(
+            stale_settle_history("http://127.0.0.1:1", "acme", None, None, None, false),
+            1,
+            "missing token must fail locally"
+        );
     }
 
     #[test]
@@ -846,5 +983,6 @@ mod tests {
     fn reset_and_history_summaries_fall_back_to_raw_body_when_not_json() {
         print_reset("acme", "http://h/dp/budget/reset", "not-json");
         print_reset_history("not-json");
+        print_stale_settle_history("not-json");
     }
 }
