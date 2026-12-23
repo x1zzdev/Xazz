@@ -95,6 +95,7 @@ gate endpoints' rules and payloads are detailed in
 | `GET` | `/security/policy/history` | Tenant policy-pack change history (`?cursor=` / `?limit=`) |
 | `GET` / `PUT` / `DELETE` | `/security/policy/history/ttl` | Effective policy-history retention window (`PUT` sets a tenant override, `DELETE` clears it) |
 | `GET` | `/security/policy/history/ttl/history` | Retention-window override change history |
+| `GET` | `/security/policy/history/sweep` | Periodic retention-sweep observability: `{ enabled, interval_secs, runs, last_sweep_epoch, last_removed }` (process-global; in-memory, resets on restart) |
 | `POST` | `/security/remediate` | Remediated code + violation report |
 | `POST` | `/security/audit` | Hash a code string and append it to the audit log (`{ hash, algorithm, timestamp, code_length, index, record_hash }`) |
 | `POST` | `/security/verify` | Check `sha256(code) == hash` and whether that hash is in the log (proof of audit, not of execution) |

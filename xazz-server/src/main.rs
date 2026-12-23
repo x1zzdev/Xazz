@@ -17,6 +17,7 @@
 //!   PUT  /security/policy/history/ttl                      → per-tenant history retention window (C2)
 //!   DELETE /security/policy/history/ttl                    → clear the tenant's retention override (C2)
 //!   GET  /security/policy/history/ttl/history?limit=&offset= → tenant's retention-override change audit (C2)
+//!   GET  /security/policy/history/sweep                   → periodic sweep observability: run count/last time (C2)
 //!   POST /security/policy/check { "code": "<xzz DSL>" }    → static guardrail inspection report
 //!   POST /security/remediate    { "code": "<xzz DSL>" }    → safe code auto-remediation (deterministic + sLM)
 //!   GET  /runs                                → run history (SQLite, issue C1)
@@ -588,6 +589,10 @@ async fn main() {
             "/security/policy/history/ttl/history",
             get(handle_policy_history_ttl_history),
         )
+        .route(
+            "/security/policy/history/sweep",
+            get(handle_policy_sweep_stats),
+        )
         .route("/security/remediate", post(handle_remediate))
         .route("/security/inference/check", post(handle_inference_check))
         .route("/runs", get(handle_runs_list))
@@ -656,9 +661,15 @@ async fn main() {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(sweep_secs)).await;
                 match store.sweep_expired_policy_history() {
-                    Ok(0) => {}
                     Ok(n) => {
-                        println!("[xazz-server] 🧹 policy-history sweep removed {n} stale row(s)")
+                        // Always log completion (not just when rows were removed)
+                        // so the sweep's cadence is observable: the ordinal and
+                        // timestamp let an operator confirm it is running.
+                        let stats = store.policy_sweep_stats();
+                        println!(
+                            "[xazz-server] 🧹 policy-history sweep #{} removed {n} stale row(s) at {}",
+                            stats.runs, stats.last_sweep_epoch
+                        );
                     }
                     Err(e) => eprintln!("[xazz-server] policy-history sweep failed: {e}"),
                 }
@@ -2109,6 +2120,33 @@ async fn handle_policy_history_ttl_history(
         "next_cursor": next_cursor,
         "history": history,
     })))
+}
+
+// ── GET /security/policy/history/sweep ───────────────────────────────────────
+
+/// Reports the periodic policy-history sweep's runtime observability (issue C2):
+/// how many sweeps have completed, when the last one ran, and how many rows it
+/// removed. Process-global and read-only; it carries no tenant data.
+///
+/// `interval_secs`/`enabled` reflect the resolved
+/// `XAZZ_POLICY_HISTORY_SWEEP_SECS` setting so an operator can confirm the
+/// sweep is actually scheduled. The count/time are in-memory: a restart resets
+/// them to zero, and multiple instances each track their own (no leader
+/// election or DB locking).
+async fn handle_policy_sweep_stats(State(state): State<AppState>) -> Json<Value> {
+    let interval_secs = store::resolve_policy_history_sweep(
+        std::env::var(store::POLICY_HISTORY_SWEEP_ENV)
+            .ok()
+            .as_deref(),
+    );
+    let stats = state.store.policy_sweep_stats();
+    Json(json!({
+        "enabled": interval_secs > 0,
+        "interval_secs": interval_secs,
+        "runs": stats.runs,
+        "last_sweep_epoch": stats.last_sweep_epoch,
+        "last_removed": stats.last_removed,
+    }))
 }
 
 // ── POST /security/policy/check ──────────────────────────────────────────────
@@ -4540,6 +4578,40 @@ v x = load(\"examples/data/seoul_air_2024.csv\") :: AQ
             store: Arc::new(store::Store::open_at(&tmp_db)),
             tenant_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
+    }
+
+    /// `GET /security/policy/history/sweep` reports the periodic sweep's runtime
+    /// observability: it starts at zero and reflects a completed sweep (issue C2).
+    #[tokio::test]
+    async fn policy_sweep_stats_endpoint_reports_runs_and_time() {
+        let tmp_db =
+            std::env::temp_dir().join(format!("xazz_server_sweep_stats_{}.db", std::process::id()));
+        let store = Arc::new(store::Store::open_at(&tmp_db));
+        // Two AppStates share one store so the snapshot survives the first call.
+        let make_state = || AppState {
+            exec_permits: Arc::new(Semaphore::new(64)),
+            store: store.clone(),
+            tenant_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        };
+
+        // No sweep has run yet: zero counters plus the resolved interval setting.
+        let Json(before) = handle_policy_sweep_stats(State(make_state())).await;
+        assert_eq!(before["runs"], 0);
+        assert_eq!(before["last_sweep_epoch"], 0);
+        assert_eq!(before["last_removed"], 0);
+        let interval = before["interval_secs"].as_u64().expect("interval_secs");
+        assert_eq!(before["enabled"], json!(interval > 0));
+
+        // A completed sweep is reflected in the snapshot.
+        store.sweep_expired_policy_history().expect("sweep");
+        let Json(after) = handle_policy_sweep_stats(State(make_state())).await;
+        assert_eq!(after["runs"], 1);
+        assert!(
+            after["last_sweep_epoch"].as_i64().unwrap() > 0,
+            "the last completion time is reported"
+        );
+
+        let _ = std::fs::remove_file(&tmp_db);
     }
 
     /// A stored pack is namespaced by tenant: only its owner reads/applies it.

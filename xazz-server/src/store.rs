@@ -17,6 +17,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -429,6 +430,25 @@ pub struct Store {
     /// expiry). A stored per-tenant override (`tenant_policy_history_config`)
     /// takes precedence over this default.
     history_ttl_secs: u64,
+    /// Completed policy-history sweeps since process start (issue C2
+    /// observability). In-memory only — no leader election or DB locking.
+    sweep_runs: AtomicU64,
+    /// Unix epoch of the last completed sweep (`0` = never).
+    sweep_last_epoch: AtomicI64,
+    /// Rows removed by the last completed sweep.
+    sweep_last_removed: AtomicU64,
+}
+
+/// Snapshot of the periodic policy-history sweep's runtime observability
+/// (issue C2). Read-only; carries no tenant data.
+#[derive(Debug, Clone, Serialize)]
+pub struct PolicySweepStats {
+    /// Completed sweeps since process start.
+    pub runs: u64,
+    /// Unix epoch of the last completed sweep (`0` = never).
+    pub last_sweep_epoch: i64,
+    /// Rows removed by the last completed sweep.
+    pub last_removed: u64,
 }
 
 impl Store {
@@ -448,6 +468,9 @@ impl Store {
             dp_window_history_max,
             policy_ttl_history_max,
             history_ttl_secs,
+            sweep_runs: AtomicU64::new(0),
+            sweep_last_epoch: AtomicI64::new(0),
+            sweep_last_removed: AtomicU64::new(0),
         }
     }
 
@@ -495,6 +518,9 @@ impl Store {
             dp_window_history_max,
             policy_ttl_history_max,
             history_ttl_secs,
+            sweep_runs: AtomicU64::new(0),
+            sweep_last_epoch: AtomicI64::new(0),
+            sweep_last_removed: AtomicU64::new(0),
         }
     }
 
@@ -1620,7 +1646,24 @@ impl Store {
         }
         tx.commit()
             .map_err(|e| format!("failed to commit policy sweep: {e}"))?;
+        // Observability (issue C2): record the completed sweep. In-memory only —
+        // no coordination is added for multi-instance deployments.
+        self.sweep_runs.fetch_add(1, Ordering::Relaxed);
+        self.sweep_last_epoch.store(now_epoch(), Ordering::Relaxed);
+        self.sweep_last_removed
+            .store(removed as u64, Ordering::Relaxed);
         Ok(removed)
+    }
+
+    /// Snapshot of the periodic policy-history sweep's runtime observability
+    /// (issue C2): completed run count, last completion time, and rows removed by
+    /// the last run. Read-only and tenant-independent.
+    pub fn policy_sweep_stats(&self) -> PolicySweepStats {
+        PolicySweepStats {
+            runs: self.sweep_runs.load(Ordering::Relaxed),
+            last_sweep_epoch: self.sweep_last_epoch.load(Ordering::Relaxed),
+            last_removed: self.sweep_last_removed.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -2733,6 +2776,56 @@ mod tests {
             store.sweep_expired_policy_history().expect("sweep again"),
             0
         );
+
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    /// The periodic sweep records in-memory observability: the completed run
+    /// count, the last completion time, and the rows removed by the last run
+    /// (issue C2). A restart resets them — no DB persistence, no coordination.
+    #[test]
+    fn policy_sweep_records_observability_stats() {
+        let db = unique_db("hist_sweep_stats");
+
+        // Seed rows under a generous cap, then sweep under a lower one.
+        let seed = Store::open_at_with_history_max(&db, 100);
+        for i in 1..=5 {
+            seed.set_tenant_policy("a", &format!(r#"{{"id":"a-{i}"}}"#), "a")
+                .expect("set a");
+        }
+
+        let store = Store::open_at_with_retention(&db, 2, 0, DEFAULT_DP_WINDOW_HISTORY_MAX, 2);
+
+        // Before any sweep the counters are at their zero defaults.
+        let fresh = store.policy_sweep_stats();
+        assert_eq!(fresh.runs, 0);
+        assert_eq!(fresh.last_sweep_epoch, 0);
+        assert_eq!(fresh.last_removed, 0);
+
+        let removed = store.sweep_expired_policy_history().expect("sweep");
+        assert_eq!(removed, 3, "a: 3 pack rows over the cap of 2");
+
+        let after = store.policy_sweep_stats();
+        assert_eq!(after.runs, 1, "one completed sweep is recorded");
+        assert!(
+            after.last_sweep_epoch > 0,
+            "the completion time is recorded"
+        );
+        assert_eq!(
+            after.last_removed, 3,
+            "the last run's removal count is recorded"
+        );
+
+        // A second, empty sweep still advances the run count and updates the
+        // time, and the last-removed count reflects the newest (zero) result.
+        assert_eq!(
+            store.sweep_expired_policy_history().expect("sweep again"),
+            0
+        );
+        let again = store.policy_sweep_stats();
+        assert_eq!(again.runs, 2);
+        assert!(again.last_sweep_epoch >= after.last_sweep_epoch);
+        assert_eq!(again.last_removed, 0);
 
         let _ = std::fs::remove_dir_all(db.parent().unwrap());
     }
