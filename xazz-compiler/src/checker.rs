@@ -911,10 +911,10 @@ impl Analyzer {
             Some(layers) => model_output_dim(layers, input_dim),
             None => return,
         };
-        if dim == 1
-            || self.models.get(model_name).is_some_and(
-                |layers| matches!(layers.last(), Some(LayerKind::Dense(width)) if *width > 1),
-            )
+        if !self
+            .models
+            .get(model_name)
+            .is_some_and(|layers| model_output_dim_mismatch(layers, input_dim))
         {
             return;
         }
@@ -1866,7 +1866,7 @@ fn sorted_keys(map: &HashMap<String, CheckerColType>) -> Vec<String> {
 /// Mirrors the runtime graph builder (`xazz-exec::dl::build_mlp`): Dense replaces
 /// the width, while Conv1d/Embedding flatten their output by multiplying. Used to
 /// catch models whose output is not the single scalar a regression target needs.
-fn model_output_dim(layers: &[LayerKind], input_dim: usize) -> usize {
+pub fn model_output_dim(layers: &[LayerKind], input_dim: usize) -> usize {
     let mut cur = input_dim;
     for layer in layers {
         match layer {
@@ -1877,6 +1877,17 @@ fn model_output_dim(layers: &[LayerKind], input_dim: usize) -> usize {
         }
     }
     cur
+}
+
+/// Whether a scalar regression target would be broadcast by this model chain.
+///
+/// True when the final output dimension is not 1, except for a classification head
+/// `Dense(k > 1)` whose logits are decoded at runtime. This is the `input_dim`-aware
+/// counterpart of the emitter's structural "last layer is not `Dense(1)`" check: a
+/// chain ending in `Conv1d(1, ..)` with a single feature is scalar and must not warn.
+pub fn model_output_dim_mismatch(layers: &[LayerKind], input_dim: usize) -> bool {
+    model_output_dim(layers, input_dim) != 1
+        && !matches!(layers.last(), Some(LayerKind::Dense(width)) if *width > 1)
 }
 
 #[cfg(test)]
@@ -2448,6 +2459,25 @@ mod tests {
         let r = check(
             "type X = { a: float, b: float, y: float };
              model CNN { Conv1d(4, 3) -> ReLU() -> Dense(1) }
+             v data = load(\"x.csv\") :: X;
+             v trained = data |> train(CNN, target: \"y\", epochs: 3);",
+        );
+        assert!(r.is_ok(), "오류: {:?}", r.errors);
+        assert!(
+            r.warnings.iter().all(|w| !w.message.contains("Dense(1)")),
+            "불필요한 경고: {:?}",
+            r.warnings.iter().map(|w| &w.message).collect::<Vec<_>>()
+        );
+    }
+
+    /// A single-feature `Conv1d(1, ..)` chain is scalar (output dim 1), so the
+    /// `input_dim`-aware guard must not warn — the emitter's structural check
+    /// used to over-warn here and now reuses this computation.
+    #[test]
+    fn conv1d_single_channel_single_feature_has_no_output_dim_warning() {
+        let r = check(
+            "type X = { a: float, y: float };
+             model CNN { Conv1d(1, 3) -> ReLU() }
              v data = load(\"x.csv\") :: X;
              v trained = data |> train(CNN, target: \"y\", epochs: 3);",
         );

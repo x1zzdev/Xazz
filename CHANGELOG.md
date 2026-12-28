@@ -9,6 +9,16 @@ Versioning: [Semantic Versioning](https://semver.org/)
 
 ## [Unreleased]
 
+### Fixed — `emit rust` 출력 차원 경고가 체커와 일치 (2026-12-28)
+
+- `xazz emit rust`의 출력 차원 경고(`emit_output_dim_warning`)가 학습 소스 스키마의
+  특성 수(input_dim)를 알 때 체커와 동일한 계산을 재사용하도록 했다. 이전에는 "마지막
+  레이어가 `Dense(1)`이 아님"만 구조적으로 판정해, 단일 특성에 `Conv1d(1, ..)`로 끝나는
+  스칼라 체인에서 오경고했다(체커는 경고하지 않음). 스키마가 없으면 기존 구조적 판정으로 폴백
+- 공유 로직 `checker::model_output_dim_mismatch`(input_dim 기반)·`model_output_dim` 공개,
+  emitter의 특성 수 계산을 `numeric_feature_count`로 공용화. 회귀 테스트 2종 추가
+- 검증: `xazz-compiler` 374, workspace `fmt`/`clippy -D warnings`/`test` 그린
+
 ### Added — `train` 감지 시 러너 기본 타임아웃 상향 (#103, 2026-12-28)
 
 - `xazz run`이 소스를 정적으로 검사해 `train(...)`(TrainStmt·`v m = ... |> train(...)`,

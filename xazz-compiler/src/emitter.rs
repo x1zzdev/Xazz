@@ -966,7 +966,9 @@ fn generate_rust_src(
                         if name == model_name
                             && matches!(layers.first(), Some(LayerKind::Embedding { .. })))
                 });
-                warn_emit_output_dim(program, model_name);
+                let input_dim = (!col_types.is_empty())
+                    .then(|| numeric_feature_count(&col_types, &config.target));
+                warn_emit_output_dim(program, model_name, input_dim);
                 if let Some(layers) = find_model_layers(program, model_name)
                     && let Some(message) =
                         embedding_vocab_emit_error(layers, &config.target, &col_types)
@@ -1016,7 +1018,10 @@ fn generate_rust_src(
                     if name == model_name
                         && matches!(layers.first(), Some(LayerKind::Embedding { .. })))
             });
-            warn_emit_output_dim(program, model_name);
+            let input_dim = var_col_types
+                .get(source_var.as_str())
+                .map(|ct| numeric_feature_count(ct, &config.target));
+            warn_emit_output_dim(program, model_name, input_dim);
             if let Some(layers) = find_model_layers(program, model_name)
                 && let Some(col_types) = var_col_types.get(source_var.as_str())
                 && let Some(message) = embedding_vocab_emit_error(layers, &config.target, col_types)
@@ -1210,15 +1215,29 @@ fn find_model_layers<'a>(program: &'a Program, model_name: &str) -> Option<&'a [
 
 /// Emit-stage counterpart to `checker::warn_model_output_dim`.
 ///
-/// A scalar regression target needs the model's final layer to be `Dense(1)`;
+/// A scalar regression target needs the model's final output to be a single value;
 /// a chain ending in Conv1d/Embedding (or `Dense(n)` with `n != 1`) makes the
 /// generated `forward` return several values, so training broadcasts the target
 /// and `predict()` later fails. The runtime is already fail-closed; this surfaces
 /// the same problem when `xazz emit rust` runs, before the generated program is
-/// compiled. `None` means the chain ends in `Dense(1)` (or has no usable layer).
-fn emit_output_dim_warning(model_name: &str, layers: &[LayerKind]) -> Option<String> {
+/// compiled.
+///
+/// When `input_dim` (the numeric feature count) is known, the warning reuses the
+/// checker's dimension computation so it agrees with `checker::warn_model_output_dim`
+/// — e.g. `Conv1d(1, ..)` on a single feature is scalar and must not warn. Without a
+/// schema it falls back to the structural check (final layer must be `Dense(1)`).
+/// `None` return means no warning.
+fn emit_output_dim_warning(
+    model_name: &str,
+    layers: &[LayerKind],
+    input_dim: Option<usize>,
+) -> Option<String> {
     let specs = dl_layer_specs(layers);
-    if specs.is_empty() || matches!(specs.last(), Some(DlLayer::Dense(1, _))) {
+    let mismatch = match input_dim {
+        Some(dim) => crate::checker::model_output_dim_mismatch(layers, dim),
+        None => !specs.is_empty() && !matches!(specs.last(), Some(DlLayer::Dense(1, _))),
+    };
+    if !mismatch {
         return None;
     }
     Some(if is_korean() {
@@ -1234,9 +1253,11 @@ fn emit_output_dim_warning(model_name: &str, layers: &[LayerKind]) -> Option<Str
 
 /// Looks up a model's layers and prints the emit-stage output-dimension warning
 /// (if any) to stderr. Shared by the `TrainStmt` and VarDecl `train()` paths.
-fn warn_emit_output_dim(program: &Program, model_name: &str) {
+/// `input_dim` is the training source's numeric feature count when its schema is
+/// known, so the warning matches the checker instead of over-warning.
+fn warn_emit_output_dim(program: &Program, model_name: &str, input_dim: Option<usize>) {
     if let Some(layers) = find_model_layers(program, model_name)
-        && let Some(msg) = emit_output_dim_warning(model_name, layers)
+        && let Some(msg) = emit_output_dim_warning(model_name, layers, input_dim)
     {
         eprintln!("[xazz] {msg}");
     }
@@ -1253,7 +1274,7 @@ fn warn_emit_output_dim(program: &Program, model_name: &str) {
 /// structural check (it warns for any final layer that is not `Dense(1)`).
 fn predict_output_is_non_scalar(program: &Program, model_name: &str) -> bool {
     find_model_layers(program, model_name)
-        .is_some_and(|layers| emit_output_dim_warning(model_name, layers).is_some())
+        .is_some_and(|layers| emit_output_dim_warning(model_name, layers, None).is_some())
 }
 
 /// Whether a schema field type counts as a numeric feature (`int`/`float`,
@@ -1264,6 +1285,15 @@ fn is_numeric_field_type(field_type: &str) -> bool {
         .and_then(|t| t.strip_suffix('>'))
         .unwrap_or(field_type);
     matches!(inner, "int" | "float")
+}
+
+/// Counts numeric feature columns (everything except the target) in a column type
+/// map. Mirrors the checker's `input_dim` used by `warn_model_output_dim`.
+fn numeric_feature_count(col_types: &HashMap<String, String>, target: &str) -> usize {
+    col_types
+        .iter()
+        .filter(|(name, ty)| name.as_str() != target && is_numeric_field_type(ty))
+        .count()
 }
 
 /// Emit-time check for a leading per-column `Embedding` vocab list (issue #278).
@@ -1290,10 +1320,7 @@ fn embedding_vocab_emit_error(
     if col_types.is_empty() {
         return None;
     }
-    let feature_count = col_types
-        .iter()
-        .filter(|(name, ty)| name.as_str() != target && is_numeric_field_type(ty))
-        .count();
+    let feature_count = numeric_feature_count(col_types, target);
     if sizes.len() == feature_count {
         return None;
     }
@@ -2714,7 +2741,7 @@ mod tests {
             },
             LayerKind::ReLU,
         ];
-        let msg = emit_output_dim_warning("CNN", &conv_only).expect("경고 없음");
+        let msg = emit_output_dim_warning("CNN", &conv_only, None).expect("경고 없음");
         assert!(msg.contains("CNN"), "모델명 누락: {msg}");
         assert!(msg.contains("Dense(1)"), "안내 누락: {msg}");
 
@@ -2726,13 +2753,13 @@ mod tests {
             LayerKind::ReLU,
         ];
         assert!(
-            emit_output_dim_warning("E", &embedding_only).is_some(),
+            emit_output_dim_warning("E", &embedding_only, None).is_some(),
             "Embedding 종단 경고 없음"
         );
 
         let dense_n = vec![LayerKind::Dense(4), LayerKind::ReLU, LayerKind::Dense(2)];
         assert!(
-            emit_output_dim_warning("D", &dense_n).is_some(),
+            emit_output_dim_warning("D", &dense_n, None).is_some(),
             "Dense(n!=1) 종단 경고 없음"
         );
     }
@@ -2748,7 +2775,39 @@ mod tests {
             LayerKind::ReLU,
             LayerKind::Dense(1),
         ];
-        assert!(emit_output_dim_warning("M", &ok).is_none(), "오경고 발생");
+        assert!(
+            emit_output_dim_warning("M", &ok, None).is_none(),
+            "오경고 발생"
+        );
+    }
+
+    /// With a known feature count the emit warning agrees with the checker: a
+    /// `Conv1d(1, ..)` on a single feature is scalar, so it must not over-warn.
+    #[test]
+    fn emit_output_dim_warning_uses_input_dim_when_known() {
+        let conv_one = vec![
+            LayerKind::Conv1d {
+                out_channels: 1,
+                kernel_size: 3,
+            },
+            LayerKind::ReLU,
+        ];
+        // Structurally non-`Dense(1)` (would warn without a schema) …
+        assert!(emit_output_dim_warning("C1", &conv_one, None).is_some());
+        // … but a single-feature `Conv1d(1, ..)` is scalar, so no warning.
+        assert!(
+            emit_output_dim_warning("C1", &conv_one, Some(1)).is_none(),
+            "input_dim=1 Conv1d(1) 오경고"
+        );
+        // Two features make it genuinely multi-output.
+        assert!(emit_output_dim_warning("C1", &conv_one, Some(2)).is_some());
+
+        // A classification head `Dense(k > 1)` is decoded at runtime, not warned.
+        let classifier = vec![LayerKind::Dense(4), LayerKind::Dense(3)];
+        assert!(
+            emit_output_dim_warning("K", &classifier, Some(2)).is_none(),
+            "분류 헤드 오경고"
+        );
     }
 
     /// VarDecl form `v m = ... |> train(...)` must emit the real Burn training
