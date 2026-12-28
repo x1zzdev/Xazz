@@ -31,8 +31,12 @@ use crate::policy::printer::escape;
 use crate::{Codegen, Lexer, Parser, StructField};
 use xazz_core::i18n::is_korean;
 
-/// default training batch size (the default in generated code).
-const DEFAULT_BATCH_SIZE: usize = 32;
+/// Default minibatch size for generated training when `batch:` is omitted.
+///
+/// Mirrors `xazz-exec`'s `DEFAULT_BATCH_SIZE` (`xazz-exec/src/dl.rs`): the
+/// emitted default is `train_n.min(256)`, so small datasets stay full-batch
+/// while large ones use a minibatch. Keep both constants in sync.
+const DEFAULT_BATCH_SIZE: usize = 256;
 /// validation split ratio upper bound (the clamp in generated code).
 const MAX_VALIDATION_SPLIT: f64 = 0.9;
 
@@ -1648,7 +1652,13 @@ fn emit_dl_train_call(
     let target = &config.target;
     let epochs = config.epochs.max(1);
     let lr = config.learning_rate;
-    let batch_size = config.batch_size.unwrap_or(DEFAULT_BATCH_SIZE).max(1);
+    // The default batch size is resolved at runtime as
+    // `train_n.min(DEFAULT_BATCH_SIZE)` to match `xazz-exec`; an explicit
+    // `batch:` is honored verbatim.
+    let batch_expr = match config.batch_size {
+        Some(b) => format!("{b}"),
+        None => format!("train_n.min({DEFAULT_BATCH_SIZE})"),
+    };
     // TODO(#162): emit parity for `split: stratified|random` and `time_column:`.
     // The runtime draws these splits in `xazz-exec::dl::select_split_indices`;
     // the standalone emitter still emits the sequential tail split.
@@ -1798,6 +1808,9 @@ fn emit_dl_train_call(
         let mut optim = AdamConfig::new().init::<TrainBackend, _>();
 
 {split_setup}
+        // Batch size for the epoch loop: explicit `batch:` or `train_n.min(256)`
+        // (mirrors xazz-exec's default). `.max(1)` guards a degenerate 0.
+        let batch_size: usize = ({batch_expr}).max(1);
         for epoch in 0..{epochs} {{
             // Deterministic epoch shuffle (same LCG as xazz-exec) so emitted
             // training reproduces the runtime batch order.
@@ -1812,7 +1825,7 @@ fn emit_dl_train_call(
             }}
             let mut loss_sum = 0f32;
             let mut steps = 0usize;
-            for chunk in order.chunks({batch_size}) {{
+            for chunk in order.chunks(batch_size) {{
                 let (x, y) = make_indexed_tensors(&xs, &ys, feature_count, chunk, &device);
                 let out = model.forward(x);
                 let loss = ((out - y).powf_scalar(2.0)).mean();
@@ -1978,15 +1991,17 @@ fn emit_dl_sweep_call(
 ) -> String {
     let target = &config.target;
     let combos = config.expand_sweep();
+    // Batch size is carried as `Option<usize>` and resolved at runtime to
+    // `train_n.min(DEFAULT_BATCH_SIZE)` when `batch:` is omitted, matching
+    // `xazz-exec`'s sweep default.
     let combo_list = combos
         .iter()
         .map(|c| {
-            format!(
-                "({}, {:.10}f64, {})",
-                c.epochs,
-                c.learning_rate,
-                c.batch_size.unwrap_or(DEFAULT_BATCH_SIZE).max(1)
-            )
+            let bs = match c.batch_size {
+                Some(b) => format!("Some({b})"),
+                None => "None".to_string(),
+            };
+            format!("({}, {:.10}f64, {})", c.epochs, c.learning_rate, bs)
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -2050,11 +2065,13 @@ fn emit_dl_sweep_call(
         let val_n = (n as f64 * {val_split}) as usize;
         let train_n = n - val_n;
 
-        let combos: Vec<(usize, f64, usize)> = vec![{combo_list}];
+        let combos: Vec<(usize, f64, Option<usize>)> = vec![{combo_list}];
         let metric = "{metric_id}";
         let patience: Option<usize> = {patience_expr};
         let mut rows: Vec<XzSweepRow> = Vec::new();
-        for (epochs, lr, batch_size) in combos {{
+        for (epochs, lr, batch_opt) in combos {{
+            // Explicit `batch:` or `train_n.min(256)` — mirrors xazz-exec.
+            let batch_size = batch_opt.unwrap_or(train_n.min({DEFAULT_BATCH_SIZE})).max(1);
             let device: Device<TrainBackend> = Default::default();
             let mut model = {model_name}::<TrainBackend>::new(&device, feature_count);
             let mut optim = AdamConfig::new().init::<TrainBackend, _>();
@@ -2740,7 +2757,7 @@ mod tests {
                  |> train(M, target: \"y\", epochs: [3, 5], lr: [0.01, 0.001]);",
         );
         assert!(
-            out.contains("let combos: Vec<(usize, f64, usize)> = vec![(3,"),
+            out.contains("let combos: Vec<(usize, f64, Option<usize>)> = vec![(3,"),
             "VarDecl 스윕 조합 목록 누락: {out}"
         );
         assert!(
@@ -2836,11 +2853,53 @@ mod tests {
              run data |> train(M, target: \"y\", epochs: [3, 5], lr: [0.01, 0.001]);",
         );
         assert!(
-            out.contains("let combos: Vec<(usize, f64, usize)> = vec![(3,"),
+            out.contains("let combos: Vec<(usize, f64, Option<usize>)> = vec![(3,"),
             "스윕 조합 목록 누락: {out}"
         );
         assert!(out.contains("(5,"), "두 번째 에폭 조합 누락: {out}");
         assert!(out.contains("best combo"), "최적 조합 출력 누락: {out}");
+    }
+
+    /// The emitted default batch size must match `xazz-exec`: `batch:` omitted
+    /// resolves to `train_n.min(256)` at runtime (both single-run and sweep),
+    /// while an explicit `batch:` is honored verbatim.
+    #[test]
+    fn emit_rust_batch_default_parity() {
+        let single_default = emit(
+            "type S = { a: float, y: float };
+             model M { Dense(4) -> Dense(1) }
+             v data = load(\"x.csv\") :: S |> train(M, target: \"y\", epochs: 3);",
+        );
+        assert!(
+            single_default.contains("let batch_size: usize = (train_n.min(256)).max(1);"),
+            "단일 실행 기본 배치가 런타임과 불일치: {single_default}"
+        );
+
+        let single_explicit = emit(
+            "type S = { a: float, y: float };
+             model M { Dense(4) -> Dense(1) }
+             v data = load(\"x.csv\") :: S |> train(M, target: \"y\", epochs: 3, batch_size: 8);",
+        );
+        assert!(
+            single_explicit.contains("let batch_size: usize = (8).max(1);"),
+            "명시 배치가 반영되지 않음: {single_explicit}"
+        );
+
+        let sweep_default = emit(
+            "type S = { a: float, y: float };
+             model M { Dense(4) -> Dense(1) }
+             v data = load(\"x.csv\") :: S
+                 |> train(M, target: \"y\", epochs: [3, 5], lr: [0.01, 0.001]);",
+        );
+        assert!(
+            sweep_default.contains("None)"),
+            "스윕 기본 배치가 None 으로 방출되지 않음: {sweep_default}"
+        );
+        assert!(
+            sweep_default
+                .contains("let batch_size = batch_opt.unwrap_or(train_n.min(256)).max(1);"),
+            "스윕 기본 배치 해석이 런타임과 불일치: {sweep_default}"
+        );
     }
 
     /// D3 sweep: the emitted selection reflects `metric:` instead of hard-coded
