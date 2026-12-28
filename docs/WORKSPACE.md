@@ -64,7 +64,7 @@ Xazz/
 │
 ├── xazz-runner/            ← xazz-exec를 스폰하는 IPC 브리지 (CLI가 스폰)
 │   └── src/
-│       └── main.rs         ← xazz-runner <file.xzz> [--verbose] [--output] + 타임아웃 하드닝
+│       └── main.rs         ← xazz-runner <file.xzz> [--verbose] [--output] [--train-hint] + 타임아웃 하드닝
 │
 ├── xazz-server/            ← REST API 서버 (독립 — CLI와 무관, workspace 버전 공유)
 ├── xazz-lsp/               ← Language Server — xazz check 진단 + hover/goto-def/rename (Track B3)

@@ -85,6 +85,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cmd.arg("--opt");
             }
 
+            // ── #103: hint the runner when the program runs `train(...)` ───────────
+            // The runner is program-agnostic, so the CLI detects training statically
+            // and asks for the higher default execution timeout (long DL/sweep runs
+            // would otherwise be truncated at 300s). Best-effort: an unreadable or
+            // unparsable source leaves the runner default in place.
+            if std::fs::read_to_string(&source_path)
+                .map(|src| xazz_compiler::emitter::source_has_train(&src))
+                .unwrap_or(false)
+            {
+                cmd.arg("--train-hint");
+            }
+
             // ── --json: print structured JSON execution result ──────────────────────
             // Capture xazz-runner's stdout, parse the [xazz:result] / [xazz:diagnostics] /
             // [xazz:train] / [xazz:dp] markers, and reassemble into a single JSON object.

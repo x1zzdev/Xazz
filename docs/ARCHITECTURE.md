@@ -172,8 +172,9 @@ keeps the `xazz` CLI binary at ~2–5 MB. The tradeoff is that `xazz-runner` and
 
 > **Security terminology:** the subprocess boundary is **process isolation**, not
 > an OS sandbox. `xazz-runner` enforces a configurable execution timeout
-> (`XAZZ_EXEC_TIMEOUT_SECS`, default 300s) as lightweight hardening, but OS-level
-> sandboxing (seccomp/landlock) is tracked as a separate milestone. See
+> (`XAZZ_EXEC_TIMEOUT_SECS`, default 300s — raised to 3600s when the CLI detects a
+> `train(...)` pipeline via `--train-hint`, #103) as lightweight hardening, but
+> OS-level sandboxing (seccomp/landlock) is tracked as a separate milestone. See
 > [docs/design/security-model.md](design/security-model.md).
 
 ---

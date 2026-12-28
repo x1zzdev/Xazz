@@ -21,7 +21,7 @@
 |------|------------------|------------------------|
 | 크레이트 격리 | CLI(Polars 없음) vs 실행 엔진(Polars+Burn) 바이너리 분리 | — |
 | 서브프로세스 격리 | 실행 실패/크래시가 CLI 프로세스 셸로 영향 차단 · 실행 경로 고정(`XAZZ_RUNNER_PATH`/`XAZZ_EXEC_PATH`, PATH 폴백 제거) | OS 리소스·syscall 제한 없음 |
-| 실행 타임아웃 | `XAZZ_EXEC_TIMEOUT_SECS`(기본 300초) 초과 시 kill, fail-closed | CPU/memory/캐시 제한 아님 |
+| 실행 타임아웃 | `XAZZ_EXEC_TIMEOUT_SECS`(기본 300초, CLI가 `train(...)` 감지 시 3600초로 상향 — `--train-hint`, #103) 초과 시 kill, fail-closed | CPU/memory/캐시 제한 아님 |
 | 가드레일 게이트 | 실행 전 PII/시크릿/경로 검사 (CLI + exec + API 3중) | 런타임 행동 통제 아님 |
 | 입력 검증 | `xazz new` 프로젝트명, IDE 파일 경로, CSV 공식 주입 등 | 파일 크기 상한 아님 |
 

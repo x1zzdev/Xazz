@@ -1045,11 +1045,39 @@ fn generate_rust_src(
 /// Returns whether the script contains DL statements (ModelDecl / TrainStmt /
 /// a `v m = ... |> train(...)` VarDecl whose ops include a train op).
 fn program_has_dl(program: &Program) -> bool {
+    program
+        .stmts
+        .iter()
+        .any(|s| matches!(s, Stmt::ModelDecl { .. }))
+        || program_has_train(program)
+}
+
+/// Returns whether the script runs any `train(...)` — a `TrainStmt` or a
+/// `v m = ... |> train(...)` VarDecl whose ops include a train op (sweeps included).
+///
+/// This is the detection the CLI uses to raise the runner's default execution
+/// timeout for long DL pipelines (#103): a `model { ... }` declaration alone does
+/// not train, so it is intentionally excluded.
+pub fn program_has_train(program: &Program) -> bool {
     program.stmts.iter().any(|s| match s {
-        Stmt::ModelDecl { .. } | Stmt::TrainStmt { .. } => true,
+        Stmt::TrainStmt { .. } => true,
         Stmt::VarDecl { ops, .. } => ops.iter().any(|op| matches!(op, PipelineOp::Train { .. })),
         _ => false,
     })
+}
+
+/// Lexes and parses `.xzz` source and reports whether it runs any `train(...)`.
+///
+/// Returns `false` on a lexer/parser error (the caller only uses this as a
+/// best-effort timeout hint; parse failures are surfaced elsewhere).
+pub fn source_has_train(source: &str) -> bool {
+    let Ok(tokens) = Lexer::new(source).tokenize() else {
+        return false;
+    };
+    let Ok(program) = Parser::new(tokens).parse() else {
+        return false;
+    };
+    program_has_train(&program)
 }
 
 /// Returns whether the script runs `predict(...)`, whose emitted code reads the
@@ -2558,6 +2586,37 @@ mod tests {
     fn emit(src: &str) -> String {
         let program = parse(src);
         generate_rust_src(&program, "test.xzz").unwrap()
+    }
+
+    #[test]
+    fn source_has_train_detects_both_train_forms() {
+        for train in [
+            "v trained = data |> train(M, target: \"y\");",
+            "run data |> train(M, target: \"y\");",
+        ] {
+            let source = format!(
+                "type S = {{ x: float, y: float }}; model M {{ Dense(1) }} v data = load(\"x.csv\") :: S; {train}"
+            );
+            assert!(source_has_train(&source), "train not detected: {source}");
+            assert!(program_has_train(&parse(&source)));
+        }
+    }
+
+    #[test]
+    fn source_has_train_ignores_model_decl_and_plain_pipelines() {
+        // A `model` declaration alone does not train.
+        assert!(!source_has_train(
+            "type S = { x: float }; model M { Dense(1) } v data = load(\"x.csv\") :: S;"
+        ));
+        // A plain non-DL pipeline does not train.
+        assert!(!source_has_train(
+            "type S = { x: float }; v data = load(\"x.csv\") :: S;"
+        ));
+    }
+
+    #[test]
+    fn source_has_train_returns_false_on_parse_error() {
+        assert!(!source_has_train("run data |> train("));
     }
 
     #[test]

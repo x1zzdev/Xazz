@@ -27,8 +27,20 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Overridable via the `XAZZ_EXEC_TIMEOUT_SECS` environment variable (values ≤ 0 ignored).
 const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 300;
 
+/// Higher default applied when the CLI signals that the program runs `train(...)`
+/// (`--train-hint`, issue #103). Deep-learning/sweep pipelines regularly exceed the
+/// 300s default; the CLI detects `train` statically and passes this hint so the
+/// engine is not silently truncated. `XAZZ_EXEC_TIMEOUT_SECS` still overrides it.
+const TRAIN_EXEC_TIMEOUT_SECS: u64 = 3600;
+
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+
+    // ── CLI→runner hint: the program contains `train(...)` (issue #103) ────────
+    // Consumed here and NOT forwarded to the engine; it only raises the default
+    // execution timeout so long DL/sweep pipelines are not silently truncated.
+    let train_hint = args.iter().any(|a| a == "--train-hint");
+    args.retain(|a| a != "--train-hint");
 
     // ── helper flags: --version / --help / --check-engine ───────────────────
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -89,11 +101,8 @@ fn main() {
             std::process::exit(1);
         });
 
-    let timeout_secs = std::env::var("XAZZ_EXEC_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS);
+    let explicit_timeout = std::env::var("XAZZ_EXEC_TIMEOUT_SECS").ok();
+    let timeout_secs = resolve_timeout_secs(explicit_timeout.as_deref(), train_hint);
 
     let started = Instant::now();
     let code = loop {
@@ -128,8 +137,25 @@ fn timeout_error_message(timeout_secs: u64) -> String {
         "[xazz-runner] ERROR: execution exceeded {timeout_secs}s — engine terminated. \
          Long-running `train`/sweep pipelines often need more time: set \
          XAZZ_EXEC_TIMEOUT_SECS to the number of seconds to allow \
-         (default {DEFAULT_EXEC_TIMEOUT_SECS}; values ≤ 0 are ignored)."
+         (defaults: {DEFAULT_EXEC_TIMEOUT_SECS}s, or {TRAIN_EXEC_TIMEOUT_SECS}s when the \
+         program runs `train`; values ≤ 0 are ignored)."
     )
+}
+
+/// Resolves the effective execution timeout (seconds).
+///
+/// An explicit `XAZZ_EXEC_TIMEOUT_SECS` value wins (values ≤ 0 or unparsable are
+/// ignored, matching the previous behaviour). Otherwise the CLI's `--train-hint`
+/// selects the higher default so long DL/sweep runs are not silently truncated.
+fn resolve_timeout_secs(explicit: Option<&str>, train_hint: bool) -> u64 {
+    explicit
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(if train_hint {
+            TRAIN_EXEC_TIMEOUT_SECS
+        } else {
+            DEFAULT_EXEC_TIMEOUT_SECS
+        })
 }
 
 fn print_usage() {
@@ -142,10 +168,15 @@ fn print_usage() {
     println!("  --help, -h           show this help");
     println!("  --check-engine       diagnose availability of the execution engine (xazz-exec)");
     println!();
+    println!("  --train-hint         internal: the program runs `train(...)`, so use the higher");
+    println!(
+        "                       default execution timeout ({TRAIN_EXEC_TIMEOUT_SECS}s). Set by the xazz CLI."
+    );
+    println!();
     println!("environment:");
     println!(
         "  XAZZ_EXEC_TIMEOUT_SECS  execution time limit in seconds \
-         (default {DEFAULT_EXEC_TIMEOUT_SECS}; values ≤ 0 ignored)"
+         (default {DEFAULT_EXEC_TIMEOUT_SECS}, or {TRAIN_EXEC_TIMEOUT_SECS} with --train-hint; values ≤ 0 ignored)"
     );
 }
 
@@ -264,5 +295,34 @@ mod tests {
             "default missing: {msg}"
         );
         assert!(msg.contains("train"), "long-run hint missing: {msg}");
+    }
+
+    #[test]
+    fn resolve_timeout_uses_train_default_only_without_explicit_override() {
+        // No override: the hint selects the higher default.
+        assert_eq!(resolve_timeout_secs(None, true), TRAIN_EXEC_TIMEOUT_SECS);
+        assert_eq!(resolve_timeout_secs(None, false), DEFAULT_EXEC_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn resolve_timeout_prefers_explicit_value_over_train_hint() {
+        assert_eq!(resolve_timeout_secs(Some("120"), true), 120);
+        assert_eq!(resolve_timeout_secs(Some("120"), false), 120);
+    }
+
+    #[test]
+    fn resolve_timeout_ignores_non_positive_or_unparsable_override() {
+        assert_eq!(
+            resolve_timeout_secs(Some("0"), true),
+            TRAIN_EXEC_TIMEOUT_SECS
+        );
+        assert_eq!(
+            resolve_timeout_secs(Some("abc"), false),
+            DEFAULT_EXEC_TIMEOUT_SECS
+        );
+        assert_eq!(
+            resolve_timeout_secs(Some("-5"), true),
+            TRAIN_EXEC_TIMEOUT_SECS
+        );
     }
 }

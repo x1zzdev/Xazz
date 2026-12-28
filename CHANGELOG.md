@@ -9,6 +9,17 @@ Versioning: [Semantic Versioning](https://semver.org/)
 
 ## [Unreleased]
 
+### Added — `train` 감지 시 러너 기본 타임아웃 상향 (#103, 2026-12-28)
+
+- `xazz run`이 소스를 정적으로 검사해 `train(...)`(TrainStmt·`v m = ... |> train(...)`,
+  스윕 포함)이 있으면 `xazz-runner`에 `--train-hint`를 전달한다. 러너는 프로그램 내용을
+  모르므로 CLI가 힌트를 준다(`xazz-compiler::emitter::source_has_train`)
+- 러너는 힌트가 있으면 기본 실행 타임아웃을 300초에서 3600초로 올린다. `XAZZ_EXEC_TIMEOUT_SECS`
+  명시 값이 항상 우선하며(≤ 0·비정수 무시), `--train-hint`는 실행 엔진으로 전달되지 않는다.
+  `model { ... }` 선언만 있고 학습이 없으면 상향하지 않는다
+- 검증: `xazz-compiler` 372·`xazz-runner` 4 단위 테스트(신규 `source_has_train`·`resolve_timeout_secs`),
+  workspace `fmt`/`clippy -D warnings`/`test` 그린
+
 ### Added — CLI 정책/레지스트리 명령의 네이티브 HTTPS (ureq/rustls, 2026-12-23)
 
 - `xazz registry deploy`/`undeploy`·`policy-status`·`policy-ttl`·`dp` 명령이 쓰는
