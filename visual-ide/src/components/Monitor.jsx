@@ -271,7 +271,15 @@ function fmtNum(value) {
  * a verdict. It borrows no success colour.
  */
 function PredictPanel({ prediction, error }) {
-  const report = prediction?.prediction?.report
+  // `predictions` carries every predict step (D3 multi-predict follow-up); fall
+  // back to the single `prediction` for older responses / the /execute echo.
+  const list =
+    Array.isArray(prediction?.predictions) && prediction.predictions.length
+      ? prediction.predictions
+      : prediction?.prediction
+        ? [prediction.prediction]
+        : []
+  const report = list.length ? list[list.length - 1]?.report : undefined
   const isMeasured = Boolean(report)
 
   if (!isMeasured && error) {
@@ -322,9 +330,8 @@ function PredictPanel({ prediction, error }) {
     )
   }
 
-  const outOfRange = Number(report.embedding_out_of_range ?? 0)
-  const nonInteger = Number(report.embedding_non_integer ?? 0)
-  const modelName = prediction?.prediction?.model_name ?? '—'
+  const modelName = list[list.length - 1]?.model_name ?? '—'
+  const multi = list.length > 1
 
   return (
     <MonitorPanel
@@ -333,21 +340,32 @@ function PredictPanel({ prediction, error }) {
       title="Predict embedding input"
       unit="count · clamped indices / truncated values"
       maturity="Real"
-      scope={`Measured from a real Full Run · model ${modelName}`}
+      scope={
+        multi
+          ? `Measured from a real Full Run · ${list.length} predict steps`
+          : `Measured from a real Full Run · model ${modelName}`
+      }
     >
       <dl className="monitor-facts">
-        <div>
-          <dt>Model</dt>
-          <dd>{modelName}</dd>
-        </div>
-        <div>
-          <dt>Out-of-range indices (clamped)</dt>
-          <dd>{outOfRange}</dd>
-        </div>
-        <div>
-          <dt>Non-integer inputs (truncated)</dt>
-          <dd>{nonInteger}</dd>
-        </div>
+        {list.map((p, i) => {
+          const r = p?.report ?? {}
+          return (
+            <div key={`${p?.model_name ?? 'model'}-${i}`} className="monitor-facts__predict">
+              <div>
+                <dt>{multi ? `Model ${i + 1}` : 'Model'}</dt>
+                <dd>{p?.model_name ?? '—'}</dd>
+              </div>
+              <div>
+                <dt>Out-of-range indices (clamped)</dt>
+                <dd>{Number(r.embedding_out_of_range ?? 0)}</dd>
+              </div>
+              <div>
+                <dt>Non-integer inputs (truncated)</dt>
+                <dd>{Number(r.embedding_non_integer ?? 0)}</dd>
+              </div>
+            </div>
+          )
+        })}
       </dl>
       <p className="monitor-caveat">
         Diagnostics only: indices beyond the vocabulary are clamped and non-integer

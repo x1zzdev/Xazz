@@ -3,8 +3,10 @@
 // The diagnostics are persisted on the run and served by GET /runs/{id}/prediction,
 // so the Monitor fetches them per recorded run (like resource telemetry). The
 // /execute response also carries `prediction` for the run it just returned and is
-// kept as a fallback. The panel must show measured facts, an honest empty state when
-// a run recorded none, and "couldn't load" when the fetch itself fails.
+// kept as a fallback. `predictions` lists every predict step (D3 multi-predict
+// follow-up); the panel shows them all instead of last-wins. The panel must show
+// measured facts, an honest empty state when a run recorded none, and "couldn't
+// load" when the fetch itself fails.
 import { expect, test } from '@playwright/test'
 import { mockServer } from './mockServer.mjs'
 
@@ -58,6 +60,43 @@ test('monitor shows predict diagnostics from GET /runs/{id}/prediction', async (
   await expect(
     panel.getByText('Non-integer inputs (truncated)').locator('..'),
   ).toContainText('1')
+})
+
+test('monitor lists every predict step when a run recorded several', async ({ page }) => {
+  await mockServer(page, {
+    'POST /execute': {
+      success: true,
+      rows: [{ pm25_pred: 24.8 }],
+      schema: [{ name: 'pm25_pred', type: 'f64' }],
+      logs: [],
+      stdout: '',
+      run_id: 7,
+    },
+    'GET /runs/7/prediction': {
+      run_id: 7,
+      tenant: '',
+      available: true,
+      prediction: {
+        model_name: 'Second',
+        report: { embedding_out_of_range: 5, embedding_non_integer: 2 },
+      },
+      predictions: [
+        { model_name: 'First', report: { embedding_out_of_range: 1, embedding_non_integer: 0 } },
+        { model_name: 'Second', report: { embedding_out_of_range: 5, embedding_non_integer: 2 } },
+      ],
+    },
+  })
+
+  await page.goto('/?screen=workspace')
+  await fullRun(page)
+
+  const panel = page.getByRole('region', { name: 'Predict embedding input' })
+  await expect(panel.getByLabel('Maturity: Real')).toBeVisible()
+  // Every predict step is listed, not just the last (last-wins regression guard).
+  await expect(panel.getByText('Model 1')).toBeVisible()
+  await expect(panel.getByText('Model 2')).toBeVisible()
+  await expect(panel.getByText('First', { exact: true })).toBeVisible()
+  await expect(panel.getByText('Second', { exact: true })).toBeVisible()
 })
 
 test('monitor falls back to the /execute prediction when the endpoint fails', async ({ page }) => {

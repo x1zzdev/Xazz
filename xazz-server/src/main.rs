@@ -180,12 +180,18 @@ fn record_run_in_store(
     error: Option<&str>,
     tenant: &str,
     resources: Option<&Value>,
-    prediction: Option<&Value>,
+    predictions: &[Value],
     training: Option<&Value>,
 ) -> i64 {
     let hash = audit_log::hash_code(code);
     let resources_json = resources.map(|v| v.to_string());
-    let prediction_json = prediction.map(|v| v.to_string());
+    // Store the full predict list (an array) so history can show every predict,
+    // not just the last (D3 multi-predict follow-up). Empty → column stays NULL.
+    let prediction_json = if predictions.is_empty() {
+        None
+    } else {
+        Some(Value::Array(predictions.to_vec()).to_string())
+    };
     let training_json = training.map(|v| v.to_string());
     match state.store.record_run(
         &hash,
@@ -497,6 +503,10 @@ struct ExecuteResponse {
     /// `[xazz:predict]` marker (issue D3). None when the script does not predict.
     #[serde(skip_serializing_if = "Option::is_none")]
     prediction: Option<Value>,
+    /// One entry per `predict` statement, in execution order (D3 multi-predict
+    /// follow-up). Empty when the script does not predict.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    predictions: Vec<Value>,
     /// Differential-privacy audit report parsed from the `[xazz:dp]` marker (v0.6).
     /// None when withDp(...) is unused — the frontend shows this as "budget unconsumed".
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1013,6 +1023,7 @@ async fn handle_execute(
                         stdout: String::new(),
                         training: None,
                         prediction: None,
+                        predictions: Vec::new(),
                         dp: None,
                         diagnostics: None,
                         policy: serde_json::to_value(&report).ok(),
@@ -1055,6 +1066,7 @@ async fn handle_execute(
                     stdout: String::new(),
                     training: None,
                     prediction: None,
+                    predictions: Vec::new(),
                     dp: None,
                     diagnostics: None,
                     policy: serde_json::to_value(&policy_report).ok(),
@@ -1237,6 +1249,7 @@ async fn run_execution_job(
             logs,
             training,
             prediction,
+            predictions,
             dp,
             diagnostics,
         } = parse_stdout_markers(&stdout, &stderr);
@@ -1274,7 +1287,7 @@ async fn run_execution_job(
             err_msg_opt.as_deref(),
             &tenant,
             resources.as_ref(),
-            prediction.as_ref(),
+            &predictions,
             training.as_ref(),
         );
 
@@ -1287,6 +1300,7 @@ async fn run_execution_job(
                 stdout,
                 training,
                 prediction,
+                predictions,
                 dp,
                 diagnostics,
                 policy: policy_value,
@@ -1302,6 +1316,7 @@ async fn run_execution_job(
                 stdout,
                 training,
                 prediction,
+                predictions,
                 dp,
                 diagnostics,
                 policy: policy_value,
@@ -1319,6 +1334,7 @@ async fn run_execution_job(
         stdout: String::new(),
         training: None,
         prediction: None,
+        predictions: Vec::new(),
         dp: None,
         diagnostics: None,
         policy: policy_for_err,
@@ -1335,6 +1351,8 @@ struct StdoutMarkers {
     logs: Vec<String>,
     training: Option<Value>,
     prediction: Option<Value>,
+    /// One entry per `[xazz:predict]` marker, in execution order (D3 follow-up).
+    predictions: Vec<Value>,
     dp: Option<Value>,
     diagnostics: Option<Value>,
 }
@@ -1344,6 +1362,7 @@ fn parse_stdout_markers(stdout: &str, stderr: &str) -> StdoutMarkers {
     let mut schema = json!([]);
     let mut training: Option<Value> = None;
     let mut prediction: Option<Value> = None;
+    let mut predictions: Vec<Value> = Vec::new();
     let mut dp: Option<Value> = None;
     let mut diagnostics: Option<Value> = None;
     let logs: Vec<String> = stderr.lines().map(|l| l.to_string()).collect();
@@ -1373,6 +1392,7 @@ fn parse_stdout_markers(stdout: &str, stderr: &str) -> StdoutMarkers {
         if let Some(json_part) = trimmed.strip_prefix("[xazz:predict] ")
             && let Ok(parsed) = serde_json::from_str::<Value>(json_part)
         {
+            predictions.push(parsed.clone());
             prediction = Some(parsed);
         }
         // Differential-privacy audit marker — single-line self-contained:
@@ -1412,6 +1432,7 @@ fn parse_stdout_markers(stdout: &str, stderr: &str) -> StdoutMarkers {
         logs,
         training,
         prediction,
+        predictions,
         dp,
         diagnostics,
     }
@@ -2426,16 +2447,27 @@ async fn handle_run_prediction(
             format!("run {id} not found (or not in tenant '{tenant}')"),
         )),
         Some(rec) => {
-            let prediction = rec
+            // Newer runs store the full predict list as a JSON array; runs recorded
+            // before the multi-predict follow-up store a single object. Normalize
+            // both so `prediction` (last) and `predictions` (all) are consistent.
+            let predictions: Vec<Value> = rec
                 .prediction_json
                 .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .map(|v| match v {
+                    Value::Array(items) => items,
+                    obj @ Value::Object(_) => vec![obj],
+                    _ => Vec::new(),
+                })
+                .unwrap_or_default();
+            let prediction = predictions.last().cloned();
             Ok(Json(match prediction {
                 Some(p) => json!({
                     "run_id": id,
                     "tenant": tenant,
                     "available": true,
                     "prediction": p,
+                    "predictions": predictions,
                 }),
                 None => json!({
                     "run_id": id,
@@ -2948,6 +2980,7 @@ fn execute_err_msg(status: StatusCode, msg: String, retry_after_secs: Option<u64
             stdout: String::new(),
             training: None,
             prediction: None,
+            predictions: Vec::new(),
             dp: None,
             diagnostics: None,
             policy: None,
@@ -3048,6 +3081,8 @@ v out = load(\"data/p.csv\") :: Patient |> select([name, patient_id, age_band]);
         assert_eq!(prediction["model_name"], "AirPredictor");
         assert_eq!(prediction["report"]["embedding_out_of_range"], 3);
         assert_eq!(prediction["report"]["embedding_non_integer"], 1);
+        assert_eq!(m.predictions.len(), 1);
+        assert_eq!(m.predictions[0], prediction);
 
         assert!(
             parse_stdout_markers("[xazz:predict] {not json\n", "")
@@ -3059,6 +3094,22 @@ v out = load(\"data/p.csv\") :: Patient |> select([name, patient_id, age_band]);
                 .prediction
                 .is_none()
         );
+    }
+
+    /// Every `[xazz:predict]` marker is retained in order, not just the last
+    /// (D3 multi-predict follow-up).
+    #[test]
+    fn multiple_predict_markers_accumulate() {
+        let stdout = "\
+[xazz:predict] {\"model_name\":\"First\"}
+[xazz:predict] {\"model_name\":\"Second\"}
+[xazz:predict] {not json
+";
+        let m = parse_stdout_markers(stdout, "");
+        assert_eq!(m.predictions.len(), 2);
+        assert_eq!(m.predictions[0]["model_name"], "First");
+        assert_eq!(m.predictions[1]["model_name"], "Second");
+        assert_eq!(m.prediction.unwrap()["model_name"], "Second");
     }
 
     /// The resources endpoint returns persisted telemetry, an honest empty state for
@@ -3141,6 +3192,28 @@ v out = load(\"data/p.csv\") :: Patient |> select([name, patient_id, age_band]);
             body["prediction"]["report"]["embedding_out_of_range"],
             json!(3)
         );
+        // Legacy single-object rows are normalized to a one-element list.
+        assert_eq!(body["predictions"].as_array().unwrap().len(), 1);
+        assert_eq!(body["predictions"][0]["model_name"], json!("AirPredictor"));
+
+        // Newer runs persist the full list as an array; the endpoint returns every
+        // predict in order, with `prediction` still holding the last.
+        let multi = r#"[{"model_name":"First"},{"model_name":"Second"}]"#;
+        let multi_run = state
+            .store
+            .record_run("p3", "success", 1, None, "acme", None, Some(multi), None)
+            .expect("insert with prediction list");
+        let multi_body = handle_run_prediction(
+            Path(multi_run),
+            State(state.clone()),
+            Extension("acme".to_string()),
+        )
+        .await
+        .expect("prediction list available")
+        .0;
+        assert_eq!(multi_body["prediction"]["model_name"], json!("Second"));
+        assert_eq!(multi_body["predictions"].as_array().unwrap().len(), 2);
+        assert_eq!(multi_body["predictions"][0]["model_name"], json!("First"));
 
         let empty = handle_run_prediction(
             Path(legacy),
@@ -5683,6 +5756,11 @@ v x = load(\"examples/data/seoul_air_2024.csv\") :: AQ
                 "echo '[xazz:predict] {{\"model_name\":\"AirPredictor\",\"report\":{{\"embedding_out_of_range\":3}}}}'"
             )
             .unwrap();
+            writeln!(
+                f,
+                "echo '[xazz:predict] {{\"model_name\":\"Second\",\"report\":{{\"embedding_out_of_range\":5}}}}'"
+            )
+            .unwrap();
             writeln!(f, "echo '[xazz:result] {{\"rows\":[],\"schema\":[]}}'").unwrap();
             f.flush().unwrap();
         }
@@ -5741,8 +5819,12 @@ v x = load(\"examples/data/seoul_air_2024.csv\") :: AQ
             .expect("get prediction")
             .expect("run exists");
         let json = recorded.prediction_json.expect("prediction persisted");
+        // The full predict list is persisted as a JSON array, in execution order.
+        assert!(json.starts_with('['), "expected array, got {json}");
         assert!(json.contains("\"model_name\":\"AirPredictor\""), "{json}");
         assert!(json.contains("\"embedding_out_of_range\":3"), "{json}");
+        assert!(json.contains("\"model_name\":\"Second\""), "{json}");
+        assert!(json.contains("\"embedding_out_of_range\":5"), "{json}");
 
         let _ = std::fs::remove_file(&script);
     }

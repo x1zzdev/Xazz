@@ -130,6 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "training": markers.training,
                     "sweep": markers.sweep,
                     "prediction": markers.prediction,
+                    "predictions": markers.predictions,
                     "dp": markers.dp,
                     "resources": resources,
                     "error": if success { None } else { Some(stderr.trim()) },
@@ -953,7 +954,11 @@ pub(crate) struct RunMarkers {
     /// `[xazz:sweep]` — combinations, metrics and winner of the last sweep.
     pub sweep: Option<serde_json::Value>,
     /// `[xazz:predict]` — embedding-input diagnostics of the last `predict` (D3).
+    /// Kept for backward compatibility; `predictions` carries every `predict`.
     pub prediction: Option<serde_json::Value>,
+    /// `[xazz:predict]` — one entry per `predict` statement, in execution order
+    /// (D3 multi-predict follow-up). Previously only the last one was kept.
+    pub predictions: Vec<serde_json::Value>,
     /// `[xazz:dp]` — one entry per `withDp` step, in execution order (issue #117).
     /// Each carries the DpReport plus the session budget after that step
     /// (`budget_spent`, `budget_total`, `budget_remaining`, the `_delta` twins, `query_count`).
@@ -1006,6 +1011,7 @@ pub(crate) fn parse_run_markers(stdout: &str) -> RunMarkers {
         if let Some(json_part) = trimmed.strip_prefix("[xazz:predict] ")
             && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_part)
         {
+            markers.predictions.push(parsed.clone());
             markers.prediction = Some(parsed);
         }
         if let Some(json_part) = trimmed.strip_prefix("[xazz:dp] ") {
@@ -1142,7 +1148,26 @@ mod run_marker_tests {
         assert_eq!(prediction["model_name"], "AirPredictor");
         assert_eq!(prediction["report"]["embedding_out_of_range"], 3);
         assert_eq!(prediction["report"]["embedding_non_integer"], 1);
+        assert_eq!(m.predictions.len(), 1);
+        assert_eq!(m.predictions[0], *prediction);
         assert!(m.training.is_none());
+    }
+
+    #[test]
+    fn multiple_predict_markers_accumulate_in_execution_order() {
+        // Previously the parser kept only the last predict (last-wins); now every
+        // predict statement is retained, while `prediction` still holds the last.
+        let stdout = "\
+[xazz:predict] {\"model_name\":\"First\",\"report\":{\"embedding_out_of_range\":1}}
+[xazz:predict] {\"model_name\":\"Second\",\"report\":{\"embedding_out_of_range\":2}}
+[xazz:predict] invalid json
+[xazz:result] {\"rows\":[],\"schema\":[]}
+";
+        let m = parse_run_markers(stdout);
+        assert_eq!(m.predictions.len(), 2);
+        assert_eq!(m.predictions[0]["model_name"], "First");
+        assert_eq!(m.predictions[1]["model_name"], "Second");
+        assert_eq!(m.prediction.as_ref().unwrap()["model_name"], "Second");
     }
 
     #[test]

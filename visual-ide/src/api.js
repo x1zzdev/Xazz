@@ -148,10 +148,12 @@ export const getRunResources = (id) =>
   request(`/runs/${encodeURIComponent(id)}/resources`)
 
 // ── Run predict diagnostics (issue D3). Persisted `[xazz:predict]` embedding
-// diagnostics for one run: { run_id, tenant, available: true, prediction } — or
-// { available: false, reason } when the run recorded none. The /execute response
-// also carries `prediction` for the run it just returned; this endpoint serves it
-// after a restore or from history. Never fabricate.
+// diagnostics for one run: { run_id, tenant, available: true, prediction,
+// predictions } — `predictions` lists every predict step and `prediction` is the
+// last one (kept for older responses) — or { available: false, reason } when the
+// run recorded none. The /execute response also carries `prediction`/`predictions`
+// for the run it just returned; this endpoint serves it after a restore or from
+// history. Never fabricate.
 export const getRunPrediction = (id) =>
   request(`/runs/${encodeURIComponent(id)}/prediction`)
 

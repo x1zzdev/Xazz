@@ -1605,9 +1605,20 @@ export function Workspace({ initialState = 'ready', onStateChange, onHome }) {
   // The /execute response already carries `prediction` for the run it returned, so
   // that is kept as a fallback: a failed fetch (e.g. a run that was not recorded)
   // must not hide diagnostics the browser already holds.
-  const loadRunPrediction = (runId, fallback) => {
+  const loadRunPrediction = (runId, fallback, fallbackPredictions) => {
+    // `fallback` is the /execute echo for the run just returned; carry its full
+    // predict list when present so the panel keeps every step, not just the last.
+    const fallbackState = fallback
+      ? {
+          available: true,
+          prediction: fallback,
+          ...(Array.isArray(fallbackPredictions) && fallbackPredictions.length
+            ? { predictions: fallbackPredictions }
+            : {}),
+        }
+      : null
     if (runId == null) {
-      setRunPrediction(fallback ? { available: true, prediction: fallback } : null)
+      setRunPrediction(fallbackState)
       setRunPredictionError(null)
       return
     }
@@ -1617,8 +1628,8 @@ export function Workspace({ initialState = 'ready', onStateChange, onHome }) {
         setRunPredictionError(null)
       })
       .catch((err) => {
-        if (fallback) {
-          setRunPrediction({ available: true, prediction: fallback })
+        if (fallbackState) {
+          setRunPrediction(fallbackState)
           setRunPredictionError(null)
         } else {
           setRunPrediction(null)
@@ -1673,7 +1684,7 @@ export function Workspace({ initialState = 'ready', onStateChange, onHome }) {
       if (result.run_id != null) sessionResults.set(result.run_id, result)
       setRunResult(result)
       loadRunResources(result.run_id)
-      loadRunPrediction(result.run_id, result.prediction)
+      loadRunPrediction(result.run_id, result.prediction, result.predictions)
       loadRunTraining(result.run_id, result.training)
       setBackendReachable(true)
       if (result.success && !result.error) {
@@ -1735,7 +1746,7 @@ export function Workspace({ initialState = 'ready', onStateChange, onHome }) {
     if (!result) return
     setRunResult(result)
     loadRunResources(runId)
-    loadRunPrediction(runId, result.prediction)
+    loadRunPrediction(runId, result.prediction, result.predictions)
     loadRunTraining(runId, result.training)
     setExecError(null)
     setLiveMessage(`Restored run #${runId} from this browser session`)
